@@ -32,6 +32,11 @@ with tempfile.TemporaryDirectory(prefix="gateway-release-") as work:
         if not (extracted / name / doc).is_file():
             raise SystemExit(f"missing {doc} in extracted archive")
     exe = extracted / name / Path(binary).name
+    if not exe.is_file():
+        raise SystemExit(f"missing {exe.name} in extracted archive")
+    if platform.startswith("freebsd-") and not sys.platform.startswith("freebsd"):
+        raise SystemExit(0)
+
     actual = subprocess.check_output([exe, "--version"], text=True, timeout=30).strip()
     expected = f"oauth2-mcp-gateway {version}"
     if actual != expected:
