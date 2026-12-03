@@ -7,7 +7,7 @@ adb shell '
   uid=$(id -u)
   sdk=$(getprop ro.build.version.sdk)
   arch=$(uname -m)
-  printf "Android shell UID %s, API %s, arch %s\n" "$uid" "$sdk" "$arch"
+  printf "Android shell UID %s, API %s, arch %s, initial umask %s\n" "$uid" "$sdk" "$arch" "$(umask)"
   test "$uid" = 2000
   test "$sdk" = 35
   test "$arch" = x86_64
@@ -34,7 +34,7 @@ run_suite() {
   test -x "$binaries/$suite"
   adb push "$binaries/$suite" "$remote/$suite"
   adb shell "chmod 700 '$remote/$suite'"
-  output=$(timeout 240s adb shell "cd '$remote' && TMPDIR='$remote' './$suite' --test-threads=2 $*") || status=$?
+  output=$(timeout 240s adb shell "umask 022 && cd '$remote' && TMPDIR='$remote' './$suite' --test-threads=2 $*") || status=$?
   printf '%s\n' "$output"
   test "$status" -eq 0
   grep -Eq '^test result: ok\. [1-9][0-9]* passed;' <<< "$output"
