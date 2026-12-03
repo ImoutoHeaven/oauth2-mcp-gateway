@@ -4962,6 +4962,11 @@ mod tests {
     use super::*;
     use std::task::Waker;
 
+    #[cfg(target_os = "android")]
+    const TEST_SH: &str = "/system/bin/sh";
+    #[cfg(all(unix, not(target_os = "android")))]
+    const TEST_SH: &str = "/bin/sh";
+
     fn request_test_session(budget: &Arc<ByteBudget>) -> Arc<StdioSession> {
         Arc::new(StdioSession {
             uid: 1,
@@ -6724,9 +6729,13 @@ time.sleep(120)
 
     #[tokio::test]
     async fn shutdown_does_not_wait_for_a_retained_ephemeral_response_guard() {
+        #[cfg(unix)]
+        let (command, args) = (TEST_SH, ["-c", "exec sleep 10"]);
+        #[cfg(windows)]
+        let (command, args) = ("python", ["-c", "import time; time.sleep(10)"]);
         let up = StdioUpstream::new(StdioUpstreamSettings {
-            command: if cfg!(windows) { "python" } else { "python3" }.into(),
-            args: vec!["-c".into(), "import time; time.sleep(10)".into()],
+            command: command.into(),
+            args: args.map(str::to_owned).into(),
             env: std::collections::BTreeMap::new(),
             cwd: None,
             max_sessions: 1,
@@ -6756,11 +6765,6 @@ time.sleep(120)
     #[cfg(unix)]
     #[tokio::test]
     async fn ephemeral_guard_survives_mid_reap_cancellation_and_zeros_live_sessions() {
-        #[cfg(target_os = "android")]
-        const TEST_SH: &str = "/system/bin/sh";
-        #[cfg(not(target_os = "android"))]
-        const TEST_SH: &str = "/bin/sh";
-
         let up = StdioUpstream::with_limits(
             StdioUpstreamSettings {
                 command: TEST_SH.to_owned(),

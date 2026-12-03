@@ -1678,16 +1678,23 @@ async fn disk_persistence_security_restart_recovery_and_rotated_retention() {
         std::os::unix::fs::symlink(&target, &link_path).unwrap();
         sym_cfg.state_path = link_path;
         assert!(OAuthEngine::open(Arc::new(sym_cfg)).is_err());
-
-        let hard_dir = TempDir::new().unwrap();
-        let mut hard_cfg = (*build_config(hard_dir.path(), &TestOpts::default())).clone();
-        let orig = hard_dir.path().join("orig.json");
-        let hard = hard_dir.path().join("hard.json");
-        std::fs::write(&orig, "{}").unwrap();
-        std::fs::hard_link(&orig, &hard).unwrap();
-        hard_cfg.state_path = orig;
-        assert!(OAuthEngine::open(Arc::new(hard_cfg)).is_err());
     }
+}
+
+#[cfg(unix)]
+#[test]
+fn engine_rejects_hard_linked_state() {
+    let dir = TempDir::new().unwrap();
+    let mut cfg = (*build_config(dir.path(), &TestOpts::default())).clone();
+    let orig = dir.path().join("orig.json");
+    let link = dir.path().join("link.json");
+    std::fs::write(&orig, serde_json::to_vec(&PersistedState::empty()).unwrap()).unwrap();
+    std::fs::hard_link(&orig, link).unwrap();
+    cfg.state_path = orig;
+    let err = OAuthEngine::open(Arc::new(cfg))
+        .err()
+        .expect("hard-linked state must be rejected");
+    assert!(err.contains("hard links"), "{err}");
 }
 
 #[tokio::test]

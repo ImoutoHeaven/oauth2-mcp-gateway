@@ -1813,7 +1813,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn rejects_symlink_and_multiple_hard_links() {
+    fn rejects_symlinked_state_file_and_parent() {
         use std::os::unix::fs::symlink;
 
         let dir = tempfile::TempDir::new().unwrap();
@@ -1837,7 +1837,12 @@ mod tests {
             dir_sym_err.contains("state directory"),
             "unexpected error: {dir_sym_err}"
         );
+    }
 
+    #[cfg(unix)]
+    #[test]
+    fn rejects_multiple_hard_links_on_open_and_save() {
+        let dir = tempfile::TempDir::new().unwrap();
         let hard_a = dir.path().join("hard_a.json");
         let hard_b = dir.path().join("hard_b.json");
         let (store, _) = StateStore::open(hard_a.clone(), unix_now()).unwrap();

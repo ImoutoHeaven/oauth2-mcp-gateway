@@ -241,7 +241,7 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2
 
-      - name: Build x86_64 Android test executable
+      - name: Build x86_64 Android test suites
         run: |
           set -euo pipefail
           ndk="${ANDROID_NDK_HOME:-${ANDROID_NDK_LATEST_HOME:-}}"
@@ -250,10 +250,18 @@ jobs:
           export CC_x86_64_linux_android="$toolchain/bin/x86_64-linux-android29-clang"
           export AR_x86_64_linux_android="$toolchain/bin/llvm-ar"
           export CARGO_TARGET_X86_64_LINUX_ANDROID_LINKER="$CC_x86_64_linux_android"
-          test_bin=$(cargo test --locked --lib --no-run --target x86_64-linux-android --message-format=json |
-            jq -r 'select(.reason == "compiler-artifact" and .target.name == "oauth2_mcp_gateway" and .profile.test and .executable != null) | .executable')
-          test -n "$test_bin"
-          install -m 700 "$test_bin" "$RUNNER_TEMP/gateway-android-tests"
+          suites=(full_e2e mcp_events_http oauth_compliance upstream_bridge)
+          targets=()
+          for suite in "${suites[@]}"; do
+            targets+=(--test "$suite")
+          done
+          artifacts="$RUNNER_TEMP/gateway-test-artifacts.jsonl"
+          cargo test --locked --lib "${targets[@]}" --no-run --target x86_64-linux-android --message-format=json > "$artifacts"
+          mkdir "$RUNNER_TEMP/gateway-android-tests"
+          for suite in oauth2_mcp_gateway "${suites[@]}"; do
+            binary=$(jq --arg suite "$suite" -r 'select(.reason == "compiler-artifact" and .target.name == $suite and .profile.test and .executable != null) | .executable' "$artifacts")
+            install -m 700 "$binary" "$RUNNER_TEMP/gateway-android-tests/$suite"
+          done
 
       - name: Enable KVM access
         run: |
@@ -262,7 +270,7 @@ jobs:
           sudo udevadm trigger --settle --name-match=kvm
           test -r /dev/kvm && test -w /dev/kvm
 
-      - name: Run Android state and trust store tests as shell UID
+      - name: Run Android test suites as shell UID
         uses: ReactiveCircus/android-emulator-runner@a421e43855164a8197daf9d8d40fe71c6996bb0d # v2.38.0
         with:
           api-level: 35
