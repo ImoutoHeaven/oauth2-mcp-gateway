@@ -196,7 +196,7 @@ jobs:
         with:
           persist-credentials: false
 
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@1.92.0
         with:
           targets: aarch64-linux-android,armv7-linux-androideabi
           components: clippy
@@ -225,3 +225,49 @@ jobs:
           export AR_armv7_linux_androideabi="$toolchain/bin/llvm-ar"
           export CARGO_TARGET_ARMV7_LINUX_ANDROIDEABI_LINKER="$toolchain/bin/armv7a-linux-androideabi29-clang"
           cargo check --locked --all-targets --target armv7-linux-androideabi
+
+  android-runtime:
+    name: test (android-x86_64)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - uses: dtolnay/rust-toolchain@1.92.0
+        with:
+          targets: x86_64-linux-android
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Build x86_64 Android test executable
+        run: |
+          set -euo pipefail
+          ndk="${ANDROID_NDK_HOME:-${ANDROID_NDK_LATEST_HOME:-}}"
+          test -n "$ndk"
+          toolchain="$ndk/toolchains/llvm/prebuilt/linux-x86_64"
+          export CC_x86_64_linux_android="$toolchain/bin/x86_64-linux-android29-clang"
+          export AR_x86_64_linux_android="$toolchain/bin/llvm-ar"
+          export CARGO_TARGET_X86_64_LINUX_ANDROID_LINKER="$CC_x86_64_linux_android"
+          test_bin=$(cargo test --locked --lib --no-run --target x86_64-linux-android --message-format=json |
+            jq -r 'select(.reason == "compiler-artifact" and .target.name == "oauth2_mcp_gateway" and .profile.test and .executable != null) | .executable')
+          test -n "$test_bin"
+          install -m 700 "$test_bin" "$RUNNER_TEMP/gateway-android-tests"
+
+      - name: Enable KVM access
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --settle --name-match=kvm
+          test -r /dev/kvm && test -w /dev/kvm
+
+      - name: Run Android state and trust store tests as shell UID
+        uses: ReactiveCircus/android-emulator-runner@a421e43855164a8197daf9d8d40fe71c6996bb0d # v2.38.0
+        with:
+          api-level: 35
+          target: default
+          arch: x86_64
+          disable-linux-hw-accel: false
+          disable-animations: false
+          script: bash scripts/ci/android-runtime.sh "$RUNNER_TEMP/gateway-android-tests"
