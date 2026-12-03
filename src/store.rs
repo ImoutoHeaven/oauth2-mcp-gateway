@@ -276,7 +276,26 @@ impl StateStore {
             path,
             save_lock: std::sync::Arc::new(std::sync::Mutex::new(())),
         };
-        cleanup_stale_temp_files(parent_dir(&store.path), &base_name);
+        let parent = parent_dir(&store.path);
+        match fs::symlink_metadata(parent) {
+            Ok(parent_meta) => {
+                if parent_meta.file_type().is_symlink() {
+                    return Err(format!(
+                        "state directory {} must not be a symbolic link",
+                        parent.display()
+                    ));
+                }
+                ensure_state_dir(parent)?;
+                cleanup_stale_temp_files(parent, &base_name);
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => {
+                return Err(format!(
+                    "cannot inspect state directory {}: {err}",
+                    parent.display()
+                ));
+            }
+        }
         match fs::symlink_metadata(&store.path) {
             Ok(meta) => {
                 validate_existing_metadata(&store.path, &meta)?;
@@ -375,7 +394,7 @@ fn parent_dir(path: &Path) -> &Path {
 }
 
 #[cfg(any(windows, test))]
-fn build_owner_only_sddl(user_sid: &str, inherit: bool) -> String {
+fn build_owner_only_sddl(user_sid: &str, inherit: bool, elevated: bool) -> String {
     let flags = if inherit { "OICI" } else { "" };
     let mut sddl = format!("D:P(A;{flags};GA;;;{user_sid})");
     if !user_sid.eq_ignore_ascii_case("S-1-5-18") {
@@ -384,25 +403,16 @@ fn build_owner_only_sddl(user_sid: &str, inherit: bool) -> String {
     if !user_sid.eq_ignore_ascii_case("S-1-5-32-544") {
         sddl.push_str(&format!("(A;{flags};GA;;;BA)"));
     }
+    if elevated {
+        sddl.push_str(&format!("S:(ML;{flags};NWNR;;;HI)"));
+    }
     sddl
 }
 
-fn create_state_dir(parent: &Path) -> Result<(), String> {
-    #[cfg(windows)]
-    let missing_dirs = windows_platform::collect_missing_ancestors(parent);
-    let mut builder = fs::DirBuilder::new();
-    builder.recursive(true);
+fn ensure_state_dir(parent: &Path) -> Result<(), String> {
     #[cfg(unix)]
     {
-        use std::os::unix::fs::DirBuilderExt;
-        builder.mode(0o700);
-    }
-    builder
-        .create(parent)
-        .map_err(|e| format!("cannot create state directory {}: {e}", parent.display()))?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
         let dir_file = OpenOptions::new()
             .read(true)
             .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
@@ -411,6 +421,14 @@ fn create_state_dir(parent: &Path) -> Result<(), String> {
         let meta = dir_file
             .metadata()
             .map_err(|e| format!("cannot stat state directory {}: {e}", parent.display()))?;
+        let current_uid = unsafe { libc::geteuid() };
+        if meta.uid() != current_uid {
+            return Err(format!(
+                "state directory {} is owned by uid {}, expected uid {current_uid}",
+                parent.display(),
+                meta.uid()
+            ));
+        }
         if (meta.permissions().mode() & 0o777) != 0o700 {
             dir_file
                 .set_permissions(fs::Permissions::from_mode(0o700))
@@ -421,20 +439,34 @@ fn create_state_dir(parent: &Path) -> Result<(), String> {
                     )
                 })?;
         }
+        Ok(())
     }
     #[cfg(windows)]
     {
-        for dir in missing_dirs.iter().skip(1).rev() {
-            windows_platform::apply_owner_only_dacl(dir, true).map_err(|e| {
-                format!(
-                    "cannot set owner-only DACL on state directory {}: {e}",
-                    dir.display()
-                )
-            })?;
-        }
-        windows_platform::verify_and_enforce_state_dir_security(parent)?;
+        windows_platform::verify_and_enforce_state_dir_security(parent)
     }
-    Ok(())
+}
+
+fn create_state_dir(parent: &Path) -> Result<(), String> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        let mut builder = fs::DirBuilder::new();
+        builder.recursive(true).mode(0o700);
+        builder
+            .create(parent)
+            .map_err(|e| format!("cannot create state directory {}: {e}", parent.display()))?;
+        ensure_state_dir(parent)
+    }
+    #[cfg(windows)]
+    {
+        let missing_dirs = windows_platform::collect_missing_ancestors(parent);
+        for dir in missing_dirs.iter().rev() {
+            windows_platform::create_private_dir_atomic(dir)
+                .map_err(|e| format!("cannot create state directory {}: {e}", dir.display()))?;
+        }
+        windows_platform::verify_and_enforce_state_dir_security(parent)
+    }
 }
 
 fn cleanup_stale_temp_files(parent: &Path, base_name: &str) {
@@ -543,7 +575,15 @@ fn read_state_file(path: &Path) -> Result<PersistedState, String> {
     validate_existing_metadata(path, &meta)?;
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let current_uid = unsafe { libc::geteuid() };
+        if meta.uid() != current_uid {
+            return Err(format!(
+                "state file {} is owned by uid {}, expected uid {current_uid}",
+                path.display(),
+                meta.uid()
+            ));
+        }
         if (meta.permissions().mode() & 0o777) != 0o600 {
             file.set_permissions(fs::Permissions::from_mode(0o600))
                 .map_err(|e| {
@@ -654,31 +694,37 @@ mod windows_platform {
     use std::fs::File;
     use std::io;
     use std::os::windows::ffi::OsStrExt;
-    use std::os::windows::io::{AsRawHandle, FromRawHandle};
+    use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
     use std::path::{Path, PathBuf};
     use std::time::Duration;
     use windows_sys::Win32::Foundation::{
-        CloseHandle, ERROR_ACCESS_DENIED, ERROR_SHARING_VIOLATION, GENERIC_READ, GENERIC_WRITE,
-        HANDLE, HLOCAL, INVALID_HANDLE_VALUE, LocalFree,
+        ERROR_ACCESS_DENIED, ERROR_ALREADY_EXISTS, ERROR_SHARING_VIOLATION, GENERIC_READ,
+        GENERIC_WRITE, HANDLE, HLOCAL, INVALID_HANDLE_VALUE, LocalFree,
     };
     use windows_sys::Win32::Security::Authorization::{
         ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW,
-        GetSecurityInfo, SDDL_REVISION_1, SE_FILE_OBJECT, SetNamedSecurityInfoW, SetSecurityInfo,
+        GetSecurityInfo, SDDL_REVISION_1, SE_FILE_OBJECT, SetSecurityInfo,
     };
     use windows_sys::Win32::Security::{
         ACCESS_ALLOWED_ACE, ACE_HEADER, ACL, ACL_SIZE_INFORMATION, AclSizeInformation,
-        DACL_SECURITY_INFORMATION, EqualSid, GetAce, GetAclInformation,
-        GetSecurityDescriptorControl, GetSecurityDescriptorDacl, GetTokenInformation, IsValidSid,
-        IsWellKnownSid, OWNER_SECURITY_INFORMATION, PROTECTED_DACL_SECURITY_INFORMATION,
-        PSECURITY_DESCRIPTOR, PSID, SE_DACL_PROTECTED, SECURITY_ATTRIBUTES, TOKEN_QUERY,
-        TOKEN_USER, TokenUser, WinBuiltinAdministratorsSid, WinLocalSystemSid,
+        CONTAINER_INHERIT_ACE, DACL_SECURITY_INFORMATION, EqualSid, GetAce, GetAclInformation,
+        GetSecurityDescriptorControl, GetSecurityDescriptorDacl, GetTokenInformation,
+        INHERIT_ONLY_ACE, IsValidSid, IsWellKnownSid, LABEL_SECURITY_INFORMATION,
+        NO_PROPAGATE_INHERIT_ACE, OBJECT_INHERIT_ACE, OWNER_SECURITY_INFORMATION,
+        PROTECTED_DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID, SE_DACL_PROTECTED,
+        SECURITY_ATTRIBUTES, SYSTEM_MANDATORY_LABEL_ACE, TOKEN_ELEVATION, TOKEN_QUERY, TOKEN_USER,
+        TokenElevation, TokenUser, WinBuiltinAdministratorsSid, WinLocalSystemSid,
     };
     use windows_sys::Win32::Storage::FileSystem::{
-        BY_HANDLE_FILE_INFORMATION, CREATE_NEW, CreateFileW, FILE_ATTRIBUTE_DIRECTORY,
-        FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
-        FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
-        GetFileInformationByHandle, MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH, MoveFileExW,
-        OPEN_EXISTING, READ_CONTROL, WRITE_DAC,
+        BY_HANDLE_FILE_INFORMATION, CREATE_NEW, CreateDirectoryW, CreateFileW,
+        FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS,
+        FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ,
+        FILE_SHARE_WRITE, GetFileInformationByHandle, MOVEFILE_REPLACE_EXISTING,
+        MOVEFILE_WRITE_THROUGH, MoveFileExW, OPEN_EXISTING, READ_CONTROL, WRITE_DAC,
+    };
+    use windows_sys::Win32::System::SystemServices::{
+        SECURITY_MANDATORY_HIGH_RID, SYSTEM_MANDATORY_LABEL_ACE_TYPE,
+        SYSTEM_MANDATORY_LABEL_NO_READ_UP, SYSTEM_MANDATORY_LABEL_NO_WRITE_UP,
     };
     use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 
@@ -687,6 +733,60 @@ mod windows_platform {
     const SID_HEADER_BYTES: usize = 8;
     const SID_MAX_SUB_AUTHORITIES: usize = 15;
 
+    struct LocalFreeGuard(*mut u16);
+
+    impl Drop for LocalFreeGuard {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                unsafe { LocalFree(self.0 as HLOCAL) };
+            }
+        }
+    }
+
+    fn sid_to_string(sid: PSID) -> io::Result<String> {
+        let mut text: *mut u16 = std::ptr::null_mut();
+        if unsafe { ConvertSidToStringSidW(sid, &mut text) } == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let _guard = LocalFreeGuard(text);
+        let mut len = 0usize;
+        unsafe {
+            while *text.add(len) != 0 {
+                len += 1;
+            }
+        }
+        Ok(String::from_utf16_lossy(unsafe {
+            std::slice::from_raw_parts(text, len)
+        }))
+    }
+
+    fn open_current_process_token() -> io::Result<OwnedHandle> {
+        let mut raw_token: HANDLE = std::ptr::null_mut();
+        if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut raw_token) } == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(unsafe { OwnedHandle::from_raw_handle(raw_token) })
+    }
+
+    pub fn is_elevated() -> io::Result<bool> {
+        let token = open_current_process_token()?;
+        let mut elevation = TOKEN_ELEVATION { TokenIsElevated: 0 };
+        let mut returned = 0u32;
+        if unsafe {
+            GetTokenInformation(
+                token.as_raw_handle(),
+                TokenElevation,
+                (&mut elevation as *mut TOKEN_ELEVATION).cast(),
+                std::mem::size_of::<TOKEN_ELEVATION>() as u32,
+                &mut returned,
+            )
+        } == 0
+        {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(elevation.TokenIsElevated != 0)
+    }
+
     struct ProcessUserSid {
         buffer: Vec<usize>,
         sddl_sid: String,
@@ -694,13 +794,8 @@ mod windows_platform {
 
     impl ProcessUserSid {
         fn current() -> io::Result<Self> {
-            let mut token: HANDLE = std::ptr::null_mut();
-            if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) } == 0 {
-                return Err(io::Error::last_os_error());
-            }
-            let res = Self::from_token(token);
-            unsafe { CloseHandle(token) };
-            res
+            let token = open_current_process_token()?;
+            Self::from_token(token.as_raw_handle())
         }
 
         fn from_token(token: HANDLE) -> io::Result<Self> {
@@ -730,19 +825,7 @@ mod windows_platform {
                     "process token returned invalid user SID",
                 ));
             }
-            let mut text: *mut u16 = std::ptr::null_mut();
-            if unsafe { ConvertSidToStringSidW(user.User.Sid, &mut text) } == 0 {
-                return Err(io::Error::last_os_error());
-            }
-            let mut len = 0usize;
-            unsafe {
-                while *text.add(len) != 0 {
-                    len += 1;
-                }
-            }
-            let sddl_sid =
-                String::from_utf16_lossy(unsafe { std::slice::from_raw_parts(text, len) });
-            unsafe { LocalFree(text as HLOCAL) };
+            let sddl_sid = sid_to_string(user.User.Sid)?;
             Ok(Self { buffer, sddl_sid })
         }
 
@@ -765,7 +848,8 @@ mod windows_platform {
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     enum HandleSecurityState {
         StrictProtected,
-        NeedsTightening,
+        NeedsDaclTightening,
+        MissingHighIntegrityLabel,
         UntrustedOwner,
     }
 
@@ -798,8 +882,12 @@ mod windows_platform {
         Ok(OwnedDescriptor(desc))
     }
 
-    fn owner_only_descriptor(user_sid: &str, inherit: bool) -> io::Result<OwnedDescriptor> {
-        let sddl = build_owner_only_sddl(user_sid, inherit);
+    fn owner_only_descriptor(
+        user_sid: &str,
+        inherit: bool,
+        elevated: bool,
+    ) -> io::Result<OwnedDescriptor> {
+        let sddl = build_owner_only_sddl(user_sid, inherit, elevated);
         descriptor_from_sddl(&sddl)
     }
 
@@ -828,24 +916,28 @@ mod windows_platform {
         missing
     }
 
-    pub fn apply_owner_only_dacl(path: &Path, inherit: bool) -> io::Result<()> {
+    pub fn create_private_dir_atomic(path: &Path) -> io::Result<()> {
         let user = ProcessUserSid::current()?;
-        let desc = owner_only_descriptor(&user.sddl_sid, inherit)?;
-        let dacl = extract_dacl(&desc)?;
-        let wpath = wide(path.as_os_str())?;
-        let status = unsafe {
-            SetNamedSecurityInfoW(
-                wpath.as_ptr(),
-                SE_FILE_OBJECT,
-                DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
-                std::ptr::null_mut(),
-                std::ptr::null_mut(),
-                dacl,
-                std::ptr::null(),
-            )
+        let elevated = is_elevated()?;
+        let desc = owner_only_descriptor(&user.sddl_sid, true, elevated)?;
+        create_dir_with_descriptor(path, &desc)
+    }
+
+    pub(super) fn create_dir_with_descriptor(
+        path: &Path,
+        desc: &OwnedDescriptor,
+    ) -> io::Result<()> {
+        let sa = SECURITY_ATTRIBUTES {
+            nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
+            lpSecurityDescriptor: desc.0,
+            bInheritHandle: 0,
         };
-        if status != 0 {
-            return Err(io::Error::from_raw_os_error(status as i32));
+        let wpath = wide(path.as_os_str())?;
+        if unsafe { CreateDirectoryW(wpath.as_ptr(), &sa) } == 0 {
+            let err = io::Error::last_os_error();
+            if err.raw_os_error() != Some(ERROR_ALREADY_EXISTS as i32) {
+                return Err(err);
+            }
         }
         Ok(())
     }
@@ -1010,23 +1102,98 @@ mod windows_platform {
         Ok(!require_inheritable || has_inheritable_ace)
     }
 
+    fn has_high_mandatory_label(sacl: *const ACL, require_inheritable: bool) -> io::Result<bool> {
+        if sacl.is_null() {
+            return Ok(false);
+        }
+        let mut acl_size = ACL_SIZE_INFORMATION {
+            AceCount: 0,
+            AclBytesInUse: 0,
+            AclBytesFree: 0,
+        };
+        if unsafe {
+            GetAclInformation(
+                sacl,
+                (&mut acl_size as *mut ACL_SIZE_INFORMATION).cast(),
+                std::mem::size_of::<ACL_SIZE_INFORMATION>() as u32,
+                AclSizeInformation,
+            )
+        } == 0
+        {
+            return Err(io::Error::last_os_error());
+        }
+
+        let required_mask = SYSTEM_MANDATORY_LABEL_NO_READ_UP | SYSTEM_MANDATORY_LABEL_NO_WRITE_UP;
+        let required_dir_flags = (CONTAINER_INHERIT_ACE | OBJECT_INHERIT_ACE) as u8;
+        let forbidden_dir_flags = (INHERIT_ONLY_ACE | NO_PROPAGATE_INHERIT_ACE) as u8;
+        let mut found_valid_label = false;
+
+        for ace_index in 0..acl_size.AceCount {
+            let mut ace_ptr: *mut c_void = std::ptr::null_mut();
+            if unsafe { GetAce(sacl, ace_index, &mut ace_ptr) } == 0 || ace_ptr.is_null() {
+                return Err(io::Error::last_os_error());
+            }
+            let header = unsafe { &*(ace_ptr as *const ACE_HEADER) };
+            if header.AceType != SYSTEM_MANDATORY_LABEL_ACE_TYPE as u8 {
+                continue;
+            }
+            if found_valid_label {
+                return Ok(false);
+            }
+            let label = unsafe { &*(ace_ptr as *const SYSTEM_MANDATORY_LABEL_ACE) };
+            let flags_ok = if require_inheritable {
+                (header.AceFlags & required_dir_flags) == required_dir_flags
+                    && (header.AceFlags & forbidden_dir_flags) == 0
+            } else {
+                (header.AceFlags & (INHERIT_ONLY_ACE as u8)) == 0
+            };
+            if !flags_ok || (label.Mask & required_mask) != required_mask {
+                return Ok(false);
+            }
+            let sid = std::ptr::addr_of!(label.SidStart).cast_mut().cast();
+            let sid_str = sid_to_string(sid)?;
+            let high_rid = sid_str
+                .strip_prefix("S-1-16-")
+                .and_then(|v| v.parse::<u32>().ok())
+                .is_some_and(|rid| rid >= SECURITY_MANDATORY_HIGH_RID as u32);
+            if !high_rid {
+                return Ok(false);
+            }
+            found_valid_label = true;
+        }
+        Ok(found_valid_label)
+    }
+
     fn inspect_handle_security(
         handle: HANDLE,
         current_user_sid: PSID,
         require_inheritable: bool,
+        elevated: bool,
     ) -> io::Result<HandleSecurityState> {
         let mut owner_sid: PSID = std::ptr::null_mut();
         let mut dacl: *mut ACL = std::ptr::null_mut();
+        let mut sacl: *mut ACL = std::ptr::null_mut();
         let mut raw_sd: PSECURITY_DESCRIPTOR = std::ptr::null_mut();
+        let info_flags = OWNER_SECURITY_INFORMATION
+            | DACL_SECURITY_INFORMATION
+            | if elevated {
+                LABEL_SECURITY_INFORMATION
+            } else {
+                0
+            };
         let status = unsafe {
             GetSecurityInfo(
                 handle,
                 SE_FILE_OBJECT,
-                OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
+                info_flags,
                 &mut owner_sid,
                 std::ptr::null_mut(),
                 &mut dacl,
-                std::ptr::null_mut(),
+                if elevated {
+                    &mut sacl
+                } else {
+                    std::ptr::null_mut()
+                },
                 &mut raw_sd,
             )
         };
@@ -1037,10 +1204,13 @@ mod windows_platform {
         if !is_trusted_sid(owner_sid, current_user_sid) {
             return Ok(HandleSecurityState::UntrustedOwner);
         }
+        if elevated && !has_high_mandatory_label(sacl, require_inheritable)? {
+            return Ok(HandleSecurityState::MissingHighIntegrityLabel);
+        }
         if is_strict_protected_dacl(sd.0, dacl, current_user_sid, require_inheritable)? {
             Ok(HandleSecurityState::StrictProtected)
         } else {
-            Ok(HandleSecurityState::NeedsTightening)
+            Ok(HandleSecurityState::NeedsDaclTightening)
         }
     }
 
@@ -1056,7 +1226,7 @@ mod windows_platform {
         user_sid_sddl: &str,
         is_dir: bool,
     ) -> io::Result<()> {
-        let desc = owner_only_descriptor(user_sid_sddl, is_dir)?;
+        let desc = owner_only_descriptor(user_sid_sddl, is_dir, false)?;
         let dacl = extract_dacl(&desc)?;
         let wpath = wide(path.as_os_str())?;
         let flags = if is_dir {
@@ -1143,31 +1313,43 @@ mod windows_platform {
                 dir.display()
             )
         })?;
-        match inspect_handle_security(dir_file.as_raw_handle(), user.psid(), true).map_err(|e| {
+        let elevated = is_elevated().map_err(|e| {
             format!(
-                "cannot inspect security descriptor on {}: {e}",
+                "cannot query process elevation for state directory {}: {e}",
                 dir.display()
             )
-        })? {
+        })?;
+        match inspect_handle_security(dir_file.as_raw_handle(), user.psid(), true, elevated)
+            .map_err(|e| {
+                format!(
+                    "cannot inspect security descriptor on {}: {e}",
+                    dir.display()
+                )
+            })? {
             HandleSecurityState::StrictProtected => Ok(()),
             HandleSecurityState::UntrustedOwner => Err(format!(
                 "state directory {} is owned by an untrusted principal",
                 dir.display()
             )),
-            HandleSecurityState::NeedsTightening => {
+            HandleSecurityState::MissingHighIntegrityLabel => Err(format!(
+                "state directory {} lacks a High Mandatory Integrity Label required for elevated processes",
+                dir.display()
+            )),
+            HandleSecurityState::NeedsDaclTightening => {
                 tighten_dacl_for_same_object(dir, &info, &user.sddl_sid, true).map_err(|e| {
                     format!(
                         "cannot enforce protected owner-only DACL on state directory {}: {e}",
                         dir.display()
                     )
                 })?;
-                let recheck = inspect_handle_security(dir_file.as_raw_handle(), user.psid(), true)
-                    .map_err(|e| {
-                        format!(
-                            "cannot re-verify security descriptor on state directory {}: {e}",
-                            dir.display()
-                        )
-                    })?;
+                let recheck =
+                    inspect_handle_security(dir_file.as_raw_handle(), user.psid(), true, elevated)
+                        .map_err(|e| {
+                            format!(
+                                "cannot re-verify security descriptor on state directory {}: {e}",
+                                dir.display()
+                            )
+                        })?;
                 if recheck != HandleSecurityState::StrictProtected {
                     return Err(format!(
                         "state directory {} failed protected DACL verification after tightening",
@@ -1190,31 +1372,44 @@ mod windows_platform {
                 path.display()
             )
         })?;
-        match inspect_handle_security(file.as_raw_handle(), user.psid(), false).map_err(|e| {
+        let elevated = is_elevated().map_err(|e| {
             format!(
-                "cannot inspect security descriptor on {}: {e}",
+                "cannot query process elevation for state file {}: {e}",
                 path.display()
             )
-        })? {
+        })?;
+        match inspect_handle_security(file.as_raw_handle(), user.psid(), false, elevated).map_err(
+            |e| {
+                format!(
+                    "cannot inspect security descriptor on {}: {e}",
+                    path.display()
+                )
+            },
+        )? {
             HandleSecurityState::StrictProtected => Ok(()),
             HandleSecurityState::UntrustedOwner => Err(format!(
                 "state file {} is owned by an untrusted principal",
                 path.display()
             )),
-            HandleSecurityState::NeedsTightening => {
+            HandleSecurityState::MissingHighIntegrityLabel => Err(format!(
+                "state file {} lacks a High Mandatory Integrity Label required for elevated processes",
+                path.display()
+            )),
+            HandleSecurityState::NeedsDaclTightening => {
                 tighten_dacl_for_same_object(path, &info, &user.sddl_sid, false).map_err(|e| {
                     format!(
                         "cannot enforce protected owner-only DACL on state file {}: {e}",
                         path.display()
                     )
                 })?;
-                let recheck = inspect_handle_security(file.as_raw_handle(), user.psid(), false)
-                    .map_err(|e| {
-                        format!(
-                            "cannot re-verify security descriptor on state file {}: {e}",
-                            path.display()
-                        )
-                    })?;
+                let recheck =
+                    inspect_handle_security(file.as_raw_handle(), user.psid(), false, elevated)
+                        .map_err(|e| {
+                            format!(
+                                "cannot re-verify security descriptor on state file {}: {e}",
+                                path.display()
+                            )
+                        })?;
                 if recheck != HandleSecurityState::StrictProtected {
                     return Err(format!(
                         "state file {} failed protected DACL verification after tightening",
@@ -1228,7 +1423,8 @@ mod windows_platform {
 
     pub fn create_private_temp_file(path: &Path) -> io::Result<File> {
         let user = ProcessUserSid::current()?;
-        let desc = owner_only_descriptor(&user.sddl_sid, false)?;
+        let elevated = is_elevated()?;
+        let desc = owner_only_descriptor(&user.sddl_sid, false, elevated)?;
         let sa = SECURITY_ATTRIBUTES {
             nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
             lpSecurityDescriptor: desc.0,
@@ -1346,8 +1542,9 @@ mod windows_platform {
         }
         let dir_file = unsafe { File::from_raw_handle(handle) };
         let user = ProcessUserSid::current()?;
+        let elevated = is_elevated()?;
         Ok(
-            inspect_handle_security(dir_file.as_raw_handle(), user.psid(), true)?
+            inspect_handle_security(dir_file.as_raw_handle(), user.psid(), true, elevated)?
                 == HandleSecurityState::StrictProtected,
         )
     }
@@ -1561,23 +1758,76 @@ mod tests {
 
     #[test]
     fn owner_only_sddl_grants_only_user_system_and_admins() {
-        let user_sddl = build_owner_only_sddl("S-1-5-21-100-200-300-1001", false);
+        let user_sddl = build_owner_only_sddl("S-1-5-21-100-200-300-1001", false, false);
         assert_eq!(
             user_sddl,
             "D:P(A;;GA;;;S-1-5-21-100-200-300-1001)(A;;GA;;;SY)(A;;GA;;;BA)"
         );
 
-        let dir_sddl = build_owner_only_sddl("S-1-5-21-100-200-300-1001", true);
+        let dir_sddl = build_owner_only_sddl("S-1-5-21-100-200-300-1001", true, false);
         assert_eq!(
             dir_sddl,
             "D:P(A;OICI;GA;;;S-1-5-21-100-200-300-1001)(A;OICI;GA;;;SY)(A;OICI;GA;;;BA)"
         );
 
-        let system_sddl = build_owner_only_sddl("S-1-5-18", false);
+        let elevated_file = build_owner_only_sddl("S-1-5-21-100-200-300-1001", false, true);
+        assert_eq!(
+            elevated_file,
+            "D:P(A;;GA;;;S-1-5-21-100-200-300-1001)(A;;GA;;;SY)(A;;GA;;;BA)S:(ML;;NWNR;;;HI)"
+        );
+
+        let elevated_dir = build_owner_only_sddl("S-1-5-21-100-200-300-1001", true, true);
+        assert_eq!(
+            elevated_dir,
+            "D:P(A;OICI;GA;;;S-1-5-21-100-200-300-1001)(A;OICI;GA;;;SY)(A;OICI;GA;;;BA)S:(ML;OICI;NWNR;;;HI)"
+        );
+
+        let system_sddl = build_owner_only_sddl("S-1-5-18", false, false);
         assert_eq!(system_sddl, "D:P(A;;GA;;;S-1-5-18)(A;;GA;;;BA)");
 
-        let admin_sddl = build_owner_only_sddl("S-1-5-32-544", true);
-        assert_eq!(admin_sddl, "D:P(A;OICI;GA;;;S-1-5-32-544)(A;OICI;GA;;;SY)");
+        let admin_sddl = build_owner_only_sddl("S-1-5-32-544", true, true);
+        assert_eq!(
+            admin_sddl,
+            "D:P(A;OICI;GA;;;S-1-5-32-544)(A;OICI;GA;;;SY)S:(ML;OICI;NWNR;;;HI)"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn open_validates_preexisting_parent_dir_without_write_and_rejects_dangling_symlink() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+
+        let dir = tempfile::TempDir::new().unwrap();
+
+        // Pre-existing state file inside a 0755 parent directory: StateStore::open must tighten
+        // the parent directory to 0700 even when no grants expire and no save occurs.
+        let parent = dir.path().join("existing_parent");
+        fs::create_dir(&parent).unwrap();
+        let state_file = parent.join("state.json");
+        fs::write(&state_file, r#"{"version":1,"clients":[],"grants":[]}"#).unwrap();
+        fs::set_permissions(&parent, fs::Permissions::from_mode(0o755)).unwrap();
+        fs::set_permissions(&state_file, fs::Permissions::from_mode(0o644)).unwrap();
+
+        let (_, loaded) = StateStore::open(state_file.clone(), unix_now()).unwrap();
+        assert_eq!(loaded, PersistedState::empty());
+        assert_eq!(
+            fs::metadata(&parent).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
+        assert_eq!(
+            fs::metadata(&state_file).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+
+        // Dangling symlink as parent directory must be rejected immediately on open.
+        let missing_target = dir.path().join("nonexistent_target");
+        let dangling_parent = dir.path().join("dangling_parent");
+        symlink(&missing_target, &dangling_parent).unwrap();
+        let err = StateStore::open(dangling_parent.join("state.json"), unix_now()).unwrap_err();
+        assert!(
+            err.contains("symbolic link"),
+            "unexpected error for dangling parent symlink: {err}"
+        );
     }
 
     #[cfg(unix)]
@@ -1628,11 +1878,13 @@ mod tests {
     #[test]
     fn windows_rejects_hard_links_and_validates_dacl_descriptors() {
         let sid = windows_platform::current_sddl_sid().unwrap();
-        let strict_file = build_owner_only_sddl(&sid, false);
+        let elevated = windows_platform::is_elevated().unwrap();
+
+        let strict_file = build_owner_only_sddl(&sid, false, elevated);
         assert!(windows_platform::sddl_satisfies_strict_dacl(&strict_file, false).unwrap());
         assert!(!windows_platform::sddl_satisfies_strict_dacl(&strict_file, true).unwrap());
 
-        let strict_dir = build_owner_only_sddl(&sid, true);
+        let strict_dir = build_owner_only_sddl(&sid, true, elevated);
         assert!(windows_platform::sddl_satisfies_strict_dacl(&strict_dir, true).unwrap());
 
         // Unprotected DACL (missing P flag) must be flagged as non-strict.
@@ -1643,29 +1895,70 @@ mod tests {
         let world_readable = format!("D:P(A;;GA;;;{sid})(A;;FR;;;WD)");
         assert!(!windows_platform::sddl_satisfies_strict_dacl(&world_readable, false).unwrap());
 
-        // Pre-created directory with inherited permissive ACL must be tightened on open/save.
         let dir = tempfile::TempDir::new().unwrap();
-        let precreated_dir = dir.path().join("precreated");
-        fs::create_dir(&precreated_dir).unwrap();
-        assert!(!windows_platform::is_dir_already_strict_protected(&precreated_dir).unwrap());
+        if elevated {
+            // Elevated processes must fail closed on pre-existing Medium-integrity directories.
+            let medium_dir = dir.path().join("medium_precreated");
+            fs::create_dir(&medium_dir).unwrap();
+            assert!(!windows_platform::is_dir_already_strict_protected(&medium_dir).unwrap());
+            let medium_file = medium_dir.join("seeded.json");
+            fs::write(&medium_file, r#"{"version":1,"clients":[],"grants":[]}"#).unwrap();
+            let err = StateStore::open(medium_file, unix_now()).unwrap_err();
+            assert!(
+                err.contains("High Mandatory Integrity Label"),
+                "expected fail-closed High MIC error, got: {err}"
+            );
 
-        let seeded = precreated_dir.join("seeded.json");
-        fs::write(&seeded, r#"{"version":1,"clients":[],"grants":[]}"#).unwrap();
-        let (store, _) = StateStore::open(seeded.clone(), unix_now()).unwrap();
-        store.save(&PersistedState::empty()).unwrap();
-        assert!(windows_platform::is_dir_already_strict_protected(&precreated_dir).unwrap());
+            // An existing High-MIC directory with an unprotected DACL must have its DACL tightened
+            // while preserving its High MIC label.
+            let weak_high_dir = dir.path().join("weak_high");
+            let weak_high_sddl = format!("D:(A;OICI;GA;;;{sid})S:(ML;OICI;NWNR;;;HI)");
+            let weak_high_desc = windows_platform::descriptor_from_sddl(&weak_high_sddl).unwrap();
+            windows_platform::create_dir_with_descriptor(&weak_high_dir, &weak_high_desc).unwrap();
+            assert!(!windows_platform::is_dir_already_strict_protected(&weak_high_dir).unwrap());
 
-        let linked = precreated_dir.join("linked.json");
-        fs::hard_link(&seeded, &linked).unwrap();
-        let open_err = StateStore::open(seeded, unix_now()).unwrap_err();
-        assert!(
-            open_err.contains("hard links"),
-            "unexpected error: {open_err}"
-        );
-        let save_err = store.save(&PersistedState::empty()).unwrap_err();
-        assert!(
-            save_err.contains("hard links"),
-            "unexpected error: {save_err}"
-        );
+            let seeded = weak_high_dir.join("seeded.json");
+            fs::write(&seeded, r#"{"version":1,"clients":[],"grants":[]}"#).unwrap();
+            let (store, _) = StateStore::open(seeded.clone(), unix_now()).unwrap();
+            store.save(&PersistedState::empty()).unwrap();
+            assert!(windows_platform::is_dir_already_strict_protected(&weak_high_dir).unwrap());
+
+            let linked = weak_high_dir.join("linked.json");
+            fs::hard_link(&seeded, &linked).unwrap();
+            let open_err = StateStore::open(seeded, unix_now()).unwrap_err();
+            assert!(
+                open_err.contains("hard links"),
+                "unexpected error: {open_err}"
+            );
+            let save_err = store.save(&PersistedState::empty()).unwrap_err();
+            assert!(
+                save_err.contains("hard links"),
+                "unexpected error: {save_err}"
+            );
+        } else {
+            // Non-elevated: pre-created directory with inherited permissive ACL must be tightened on open/save.
+            let precreated_dir = dir.path().join("precreated");
+            fs::create_dir(&precreated_dir).unwrap();
+            assert!(!windows_platform::is_dir_already_strict_protected(&precreated_dir).unwrap());
+
+            let seeded = precreated_dir.join("seeded.json");
+            fs::write(&seeded, r#"{"version":1,"clients":[],"grants":[]}"#).unwrap();
+            let (store, _) = StateStore::open(seeded.clone(), unix_now()).unwrap();
+            store.save(&PersistedState::empty()).unwrap();
+            assert!(windows_platform::is_dir_already_strict_protected(&precreated_dir).unwrap());
+
+            let linked = precreated_dir.join("linked.json");
+            fs::hard_link(&seeded, &linked).unwrap();
+            let open_err = StateStore::open(seeded, unix_now()).unwrap_err();
+            assert!(
+                open_err.contains("hard links"),
+                "unexpected error: {open_err}"
+            );
+            let save_err = store.save(&PersistedState::empty()).unwrap_err();
+            assert!(
+                save_err.contains("hard links"),
+                "unexpected error: {save_err}"
+            );
+        }
     }
 }

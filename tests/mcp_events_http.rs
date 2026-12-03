@@ -441,7 +441,7 @@ async fn http_upstream_events_list_poll_and_sse_stream_passthrough() {
         r#"{{
           "listen": "127.0.0.1:0",
           "public_url": "{PUBLIC_URL}",
-          "state_path": "state.json",
+          "state_path": "state/state.json",
           "oauth": {{ "owner_password_hash": "{owner_hash}" }},
           "upstream": {{
             "transport": "http",
@@ -762,7 +762,7 @@ async fn http_upstream_preserves_gzip_sse_bytes_and_encoding() {
             &json!({
                 "listen": "127.0.0.1:0",
                 "public_url": PUBLIC_URL,
-                "state_path": "state.json",
+                "state_path": "state/state.json",
                 "oauth": { "owner_password_hash": owner_hash },
                 "upstream": {
                     "transport": "http",

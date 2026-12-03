@@ -3623,7 +3623,7 @@ mod tests {
                 &json!({
                     "listen": "127.0.0.1:0",
                     "public_url": "https://mcp.example.com",
-                    "state_path": "state.json",
+                    "state_path": "state/state.json",
                     "oauth": {
                         "owner_password_hash": owner_hash,
                         "max_registered_clients": 16

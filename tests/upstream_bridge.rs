@@ -403,7 +403,7 @@ async fn http_passthrough_large_streaming_put_get_and_traversal_blocking() {
         r#"{{
           "listen": "127.0.0.1:0",
           "public_url": "https://mcp.example.com",
-          "state_path": "state.json",
+          "state_path": "state/state.json",
           "oauth": {{ "owner_password_hash": "{hash}" }},
           "upstream": {{
             "transport": "http",
@@ -1914,7 +1914,7 @@ async fn server_routing_order_healthz_unauth_mcp_404_and_shutdown() {
         r#"{{
           "listen": "127.0.0.1:0",
           "public_url": "https://mcp.example.com",
-          "state_path": "state.json",
+          "state_path": "state/state.json",
           "oauth": {{ "owner_password_hash": "{hash}" }},
           "upstream": {{
             "transport": "stdio",
@@ -2739,7 +2739,7 @@ async fn server_origin_validation_blocks_cross_site_requests() {
         r#"{{
           "listen": "127.0.0.1:0",
           "public_url": "https://mcp.example.com",
-          "state_path": "state.json",
+          "state_path": "state/state.json",
           "oauth": {{ "owner_password_hash": "{hash}" }},
           "upstream": {{
             "transport": "stdio",

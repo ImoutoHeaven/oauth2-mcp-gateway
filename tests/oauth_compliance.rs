@@ -3093,7 +3093,7 @@ async fn refresh_grace_defaults_to_access_token_ttl_one_hour_and_syncs_with_acce
         &json!({
             "listen": "127.0.0.1:0",
             "public_url": "http://127.0.0.1:8080",
-            "state_path": tmp.path().join("default-state.json").to_string_lossy(),
+            "state_path": tmp.path().join("state/default-state.json").to_string_lossy(),
             "oauth": {
                 "owner_password_hash": hash,
                 "scopes": ["mcp"]
@@ -3114,7 +3114,7 @@ async fn refresh_grace_defaults_to_access_token_ttl_one_hour_and_syncs_with_acce
         &json!({
             "listen": "127.0.0.1:0",
             "public_url": "http://127.0.0.1:8080",
-            "state_path": tmp.path().join("synced-state.json").to_string_lossy(),
+            "state_path": tmp.path().join("state/synced-state.json").to_string_lossy(),
             "oauth": {
                 "owner_password_hash": hash,
                 "access_token_ttl_secs": 1800,
@@ -3135,7 +3135,7 @@ async fn refresh_grace_defaults_to_access_token_ttl_one_hour_and_syncs_with_acce
         &json!({
             "listen": "127.0.0.1:0",
             "public_url": "http://127.0.0.1:8080",
-            "state_path": tmp.path().join("over-state.json").to_string_lossy(),
+            "state_path": tmp.path().join("state/over-state.json").to_string_lossy(),
             "oauth": {
                 "owner_password_hash": hash,
                 "refresh_grace_secs": 86_401,
@@ -3304,7 +3304,7 @@ async fn trusted_proxies_xff_extraction_and_untrusted_loopback_token_bucket() {
             &json!({
                 "listen": "127.0.0.1:0",
                 "public_url": "https://mcp.example.com",
-                "state_path": "proxy_state.json",
+                "state_path": "state/proxy_state.json",
                 "trusted_proxies": ["127.0.0.1", "10.0.0.1"],
                 "oauth": { "owner_password_hash": pw_hash },
                 "upstream": {
@@ -3551,7 +3551,7 @@ async fn cidr_trusted_proxies_and_x_real_ip_fallback() {
             &json!({
                 "listen": "127.0.0.1:0",
                 "public_url": "https://mcp.example.com",
-                "state_path": "cidr_state.json",
+                "state_path": "state/cidr_state.json",
                 "trusted_proxies": ["10.0.0.0/8", "fd00::/8"],
                 "oauth": { "owner_password_hash": pw_hash },
                 "upstream": {

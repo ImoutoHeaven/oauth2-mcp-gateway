@@ -409,7 +409,7 @@ async fn e2e_http_oauth_flow_bearer_pool_sse_stripping_and_passthrough() {
     let cfg_json = json!({
         "listen": "127.0.0.1:0",
         "public_url": PUBLIC_URL,
-        "state_path": tmp.path().join("state.json").to_string_lossy(),
+        "state_path": tmp.path().join("state/state.json").to_string_lossy(),
         "oauth": {
             "owner_password_hash": fast_owner_hash(),
             "scopes": ["mcp"],
@@ -653,7 +653,7 @@ async fn e2e_ten_way_concurrent_refresh_rotation_and_replay_breach() {
     let cfg_json = json!({
         "listen": "127.0.0.1:0",
         "public_url": PUBLIC_URL,
-        "state_path": tmp.path().join("state.json").to_string_lossy(),
+        "state_path": tmp.path().join("state/state.json").to_string_lossy(),
         "oauth": {
             "owner_password_hash": fast_owner_hash(),
             "scopes": ["mcp"],
@@ -793,7 +793,7 @@ async fn e2e_stdio_grant_isolation_revocation_process_reap_and_cli_smoke() {
     let cfg_json = json!({
         "listen": "127.0.0.1:0",
         "public_url": PUBLIC_URL,
-        "state_path": tmp.path().join("state.json").to_string_lossy(),
+        "state_path": tmp.path().join("state/state.json").to_string_lossy(),
         "oauth": {
             "owner_password_hash": fast_owner_hash(),
             "scopes": ["mcp"],
@@ -1153,7 +1153,7 @@ async fn e2e_custom_resource_path_host_rebinding_discovery_cors_and_http_revocat
         "listen": "127.0.0.1:0",
         "public_url": PUBLIC_URL,
         "resource_path": "/bridge/mcp",
-        "state_path": tmp.path().join("state.json").to_string_lossy(),
+        "state_path": tmp.path().join("state/state.json").to_string_lossy(),
         "oauth": {
             "owner_password_hash": fast_owner_hash(),
             "scopes": ["mcp"],
@@ -1561,7 +1561,7 @@ async fn e2e_auth_context_delegation_loopback_check_and_status_decoupling() {
     let cfg_json = json!({
         "listen": gw_addr.to_string(),
         "public_url": PUBLIC_URL,
-        "state_path": tmp.path().join("state.json").to_string_lossy(),
+        "state_path": tmp.path().join("state/state.json").to_string_lossy(),
         "oauth": {
             "owner_password_hash": fast_owner_hash(),
             "scopes": ["mcp", "hooks"],

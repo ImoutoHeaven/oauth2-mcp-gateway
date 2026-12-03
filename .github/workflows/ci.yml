@@ -186,3 +186,42 @@ jobs:
             ci-*.log
             ci-freebsd-exit-code.txt
           if-no-files-found: ignore
+
+  android:
+    name: check (android-arm64)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android,armv7-linux-androideabi
+          components: clippy
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: clippy and test build (aarch64-linux-android)
+        run: |
+          set -eu
+          ndk="${ANDROID_NDK_HOME:-${ANDROID_NDK_LATEST_HOME:-}}"
+          test -n "$ndk"
+          toolchain="$ndk/toolchains/llvm/prebuilt/linux-x86_64"
+          export CC_aarch64_linux_android="$toolchain/bin/aarch64-linux-android29-clang"
+          export AR_aarch64_linux_android="$toolchain/bin/llvm-ar"
+          export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="$toolchain/bin/aarch64-linux-android29-clang"
+          cargo clippy --locked --all-targets --target aarch64-linux-android -- -D warnings
+          cargo test --locked --no-run --target aarch64-linux-android
+
+      - name: check 32-bit Android code (armv7-linux-androideabi)
+        run: |
+          set -eu
+          ndk="${ANDROID_NDK_HOME:-${ANDROID_NDK_LATEST_HOME:-}}"
+          test -n "$ndk"
+          toolchain="$ndk/toolchains/llvm/prebuilt/linux-x86_64"
+          export CC_armv7_linux_androideabi="$toolchain/bin/armv7a-linux-androideabi29-clang"
+          export AR_armv7_linux_androideabi="$toolchain/bin/llvm-ar"
+          export CARGO_TARGET_ARMV7_LINUX_ANDROIDEABI_LINKER="$toolchain/bin/armv7a-linux-androideabi29-clang"
+          cargo check --locked --all-targets --target armv7-linux-androideabi

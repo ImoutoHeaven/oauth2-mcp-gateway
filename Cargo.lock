@@ -609,6 +609,7 @@ dependencies = [
  "hyper-rustls",
  "hyper-util",
  "libc",
+ "rustls",
  "serde",
  "serde_json",
  "sha2",

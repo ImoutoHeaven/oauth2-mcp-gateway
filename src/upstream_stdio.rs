@@ -106,6 +106,16 @@ const SAFE_ENV_ALLOWLIST: &[&str] = &[
     "ProgramData",
     "CommonProgramFiles",
     "SYSTEMDRIVE",
+    #[cfg(target_os = "android")]
+    "PREFIX",
+    #[cfg(target_os = "android")]
+    "ANDROID_ROOT",
+    #[cfg(target_os = "android")]
+    "ANDROID_DATA",
+    #[cfg(target_os = "android")]
+    "ANDROID_RUNTIME_ROOT",
+    #[cfg(target_os = "android")]
+    "ANDROID_TZDATA_ROOT",
 ];
 
 static NEXT_SESSION_UID: AtomicU64 = AtomicU64::new(1);
@@ -6725,9 +6735,14 @@ time.sleep(120)
     #[cfg(unix)]
     #[tokio::test]
     async fn ephemeral_guard_survives_mid_reap_cancellation_and_zeros_live_sessions() {
+        #[cfg(target_os = "android")]
+        const TEST_SH: &str = "/system/bin/sh";
+        #[cfg(not(target_os = "android"))]
+        const TEST_SH: &str = "/bin/sh";
+
         let up = StdioUpstream::with_limits(
             StdioUpstreamSettings {
-                command: "/bin/sh".to_owned(),
+                command: TEST_SH.to_owned(),
                 // Ignore stdin EOF so reaping blocks across STDIN_GRACE_WAIT (200 ms) and requires SIGTERM.
                 args: vec!["-c".to_owned(), "sleep 10".to_owned()],
                 env: std::collections::BTreeMap::new(),
