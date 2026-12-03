@@ -546,6 +546,14 @@ fn validate_existing_metadata(path: &Path, meta: &fs::Metadata) -> Result<(), St
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
+        let current_uid = unsafe { libc::geteuid() };
+        if meta.uid() != current_uid {
+            return Err(format!(
+                "state file {} is owned by uid {}, expected uid {current_uid}",
+                path.display(),
+                meta.uid()
+            ));
+        }
         if meta.nlink() > 1 {
             return Err(format!(
                 "state_path {} must not have multiple hard links",
@@ -581,15 +589,7 @@ fn read_state_file(path: &Path) -> Result<PersistedState, String> {
     validate_existing_metadata(path, &meta)?;
     #[cfg(unix)]
     {
-        use std::os::unix::fs::{MetadataExt, PermissionsExt};
-        let current_uid = unsafe { libc::geteuid() };
-        if meta.uid() != current_uid {
-            return Err(format!(
-                "state file {} is owned by uid {}, expected uid {current_uid}",
-                path.display(),
-                meta.uid()
-            ));
-        }
+        use std::os::unix::fs::PermissionsExt;
         if (meta.permissions().mode() & 0o777) != 0o600 {
             file.set_permissions(fs::Permissions::from_mode(0o600))
                 .map_err(|e| {
@@ -1853,6 +1853,24 @@ mod tests {
             save_err.contains("hard links"),
             "unexpected error: {save_err}"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unix_save_rejects_existing_file_owned_by_another_uid() {
+        if unsafe { libc::geteuid() } != 0 {
+            return;
+        }
+
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("private/state.json");
+        let (store, empty) = StateStore::open(path.clone(), unix_now()).unwrap();
+        let original = fs::read(&path).unwrap();
+        std::os::unix::fs::chown(&path, Some(65534), None).unwrap();
+
+        let err = store.save(&empty).unwrap_err();
+        assert!(err.contains("expected uid 0"), "{err}");
+        assert_eq!(fs::read(&path).unwrap(), original);
     }
 
     #[cfg(windows)]
