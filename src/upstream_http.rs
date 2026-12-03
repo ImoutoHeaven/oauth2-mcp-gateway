@@ -2004,86 +2004,83 @@ fn build_https_connector(
 }
 
 #[cfg(any(target_os = "android", test))]
-fn load_android_ca_certs_from<T>(
+fn load_android_root_store_from(
     ssl_cert_file: Option<&std::ffi::OsStr>,
     ssl_cert_dir: Option<&std::ffi::OsStr>,
     prefix: Option<&std::ffi::OsStr>,
     system_dirs: &[&std::path::Path],
-    mut parse_file: impl FnMut(&std::path::Path, &mut Vec<T>),
-) -> Result<Vec<T>, String> {
-    fn scan_dir<T>(
-        dir: &std::path::Path,
-        out: &mut Vec<T>,
-        parse_file: &mut impl FnMut(&std::path::Path, &mut Vec<T>),
-    ) {
+) -> Result<rustls::RootCertStore, String> {
+    use rustls::pki_types::CertificateDer;
+    use rustls::pki_types::pem::PemObject;
+
+    fn load_file(path: &std::path::Path, roots: &mut rustls::RootCertStore) {
+        if !std::fs::metadata(path).is_ok_and(|meta| meta.is_file()) {
+            return;
+        }
+        let Ok(bytes) = std::fs::read(path) else {
+            return;
+        };
+        roots.add_parsable_certificates(CertificateDer::pem_slice_iter(&bytes).flatten());
+    }
+
+    fn scan_dir(dir: &std::path::Path, roots: &mut rustls::RootCertStore) {
         let Ok(entries) = std::fs::read_dir(dir) else {
             return;
         };
         for entry in entries.flatten() {
-            let path = entry.path();
-            if std::fs::metadata(&path).is_ok_and(|meta| meta.is_file()) {
-                parse_file(&path, out);
-            }
+            load_file(&entry.path(), roots);
         }
     }
 
     let cert_file = ssl_cert_file.filter(|v| !v.is_empty());
     let cert_dir = ssl_cert_dir.filter(|v| !v.is_empty());
-    let mut certs = Vec::new();
+    let mut roots = rustls::RootCertStore::empty();
 
     if cert_file.is_some() || cert_dir.is_some() {
         if let Some(file) = cert_file {
-            let path = std::path::Path::new(file);
-            if std::fs::metadata(path).is_ok_and(|meta| meta.is_file()) {
-                parse_file(path, &mut certs);
-            }
+            load_file(std::path::Path::new(file), &mut roots);
         }
         if let Some(dirs) = cert_dir {
             for dir in std::env::split_paths(dirs) {
                 if !dir.as_os_str().is_empty() {
-                    scan_dir(&dir, &mut certs, &mut parse_file);
+                    scan_dir(&dir, &mut roots);
                 }
             }
         }
-        if certs.is_empty() {
+        if roots.is_empty() {
             return Err(
                 "failed to load native TLS roots: no valid CA certificates found in SSL_CERT_FILE/SSL_CERT_DIR"
                     .to_owned(),
             );
         }
-        return Ok(certs);
+        return Ok(roots);
     }
 
     if let Some(prefix) = prefix.filter(|v| !v.is_empty()) {
         let bundle = std::path::Path::new(prefix).join("etc/tls/cert.pem");
-        if std::fs::metadata(&bundle).is_ok_and(|meta| meta.is_file()) {
-            parse_file(&bundle, &mut certs);
-        }
+        load_file(&bundle, &mut roots);
     }
 
-    if certs.is_empty() {
+    if roots.is_empty() {
         for &dir in system_dirs {
-            scan_dir(dir, &mut certs, &mut parse_file);
-            if !certs.is_empty() {
+            scan_dir(dir, &mut roots);
+            if !roots.is_empty() {
                 break;
             }
         }
     }
 
-    if certs.is_empty() {
+    if roots.is_empty() {
         return Err(
             "failed to load native TLS roots: no valid Android/Termux CA certificates found"
                 .to_owned(),
         );
     }
-    Ok(certs)
+    Ok(roots)
 }
 
 #[cfg(target_os = "android")]
 fn load_android_root_store() -> Result<rustls::RootCertStore, String> {
-    use rustls::pki_types::CertificateDer;
-    use rustls::pki_types::pem::PemObject;
-
     let ssl_cert_file = std::env::var_os("SSL_CERT_FILE");
     let ssl_cert_dir = std::env::var_os("SSL_CERT_DIR");
     let prefix = std::env::var_os("PREFIX");
@@ -2092,30 +2089,12 @@ fn load_android_root_store() -> Result<rustls::RootCertStore, String> {
         std::path::Path::new("/system/etc/security/cacerts"),
     ];
 
-    let certs = load_android_ca_certs_from(
+    load_android_root_store_from(
         ssl_cert_file.as_deref(),
         ssl_cert_dir.as_deref(),
         prefix.as_deref(),
         &system_dirs,
-        |path, out| {
-            let Ok(bytes) = std::fs::read(path) else {
-                return;
-            };
-            for cert in CertificateDer::pem_slice_iter(&bytes).flatten() {
-                out.push(cert);
-            }
-        },
-    )?;
-
-    let mut roots = rustls::RootCertStore::empty();
-    let (added, _) = roots.add_parsable_certificates(certs);
-    if added == 0 {
-        return Err(
-            "failed to load native TLS roots: no parsable Android/Termux CA certificates found"
-                .to_owned(),
-        );
-    }
-    Ok(roots)
+    )
 }
 
 #[cfg(test)]
@@ -2709,107 +2688,54 @@ mod tests {
 
     #[test]
     fn android_ca_discovery_enforces_authoritative_overrides_and_fallback_order() {
+        const CERT: &str = include_str!("../tests/fixtures/android-test-ca.pem");
+        const INVALID: &str = "-----BEGIN CERTIFICATE-----\nYQ==\n-----END CERTIFICATE-----\n";
         let dir = tempfile::TempDir::new().unwrap();
         let prefix = dir.path().join("prefix");
         let termux_tls = prefix.join("etc/tls");
-        std::fs::create_dir_all(&termux_tls).unwrap();
-        let termux_bundle = termux_tls.join("cert.pem");
-        std::fs::write(&termux_bundle, "CERT:termux\n").unwrap();
-
         let conscrypt = dir.path().join("conscrypt");
         let system = dir.path().join("system");
-        std::fs::create_dir_all(&conscrypt).unwrap();
-        std::fs::create_dir_all(&system).unwrap();
-        std::fs::create_dir_all(conscrypt.join("nested_subdir")).unwrap();
-        std::fs::write(
-            conscrypt.join("good.0"),
-            "OpenSSL metadata\nCERT:conscrypt\n",
-        )
-        .unwrap();
-        std::fs::write(conscrypt.join("bad.0"), "not a cert\n").unwrap();
-        std::fs::write(system.join("legacy.0"), "CERT:system\n").unwrap();
+        for path in [&termux_tls, &conscrypt, &system] {
+            std::fs::create_dir_all(path).unwrap();
+        }
+        std::fs::create_dir(conscrypt.join("nested")).unwrap();
+        let termux_bundle = termux_tls.join("cert.pem");
+        let conscrypt_cert = conscrypt.join("good.0");
+        let system_cert = system.join("legacy.0");
+        std::fs::write(&termux_bundle, format!("{INVALID}{CERT}")).unwrap();
+        std::fs::write(&conscrypt_cert, format!("OpenSSL metadata\n{CERT}{CERT}")).unwrap();
+        std::fs::write(&system_cert, CERT.repeat(3)).unwrap();
 
-        let parse_marker = |path: &std::path::Path, out: &mut Vec<String>| {
-            let Ok(text) = std::fs::read_to_string(path) else {
-                return;
-            };
-            for line in text.lines() {
-                if let Some(tag) = line.strip_prefix("CERT:") {
-                    out.push(tag.to_owned());
-                }
-            }
+        let dirs = [conscrypt.as_path(), system.as_path()];
+        let load_default =
+            || load_android_root_store_from(None, None, Some(prefix.as_os_str()), &dirs);
+        assert_eq!(load_default().unwrap().len(), 1);
+        std::fs::write(&termux_bundle, INVALID).unwrap();
+        assert_eq!(load_default().unwrap().len(), 2);
+        std::fs::write(&conscrypt_cert, INVALID).unwrap();
+        assert_eq!(load_default().unwrap().len(), 3);
+
+        let load_override = |file, dirs_override| {
+            load_android_root_store_from(file, dirs_override, Some(prefix.as_os_str()), &dirs)
         };
+        let err = load_override(Some(termux_bundle.as_os_str()), None).unwrap_err();
+        assert!(err.contains("SSL_CERT_FILE/SSL_CERT_DIR"), "{err}");
 
-        // 1. Explicit SSL_CERT_FILE pointing at an invalid/empty file fails closed without falling back.
-        let empty_override = dir.path().join("empty.pem");
-        std::fs::write(&empty_override, "garbage\n").unwrap();
-        let err = load_android_ca_certs_from(
-            Some(empty_override.as_os_str()),
-            None,
-            Some(prefix.as_os_str()),
-            &[conscrypt.as_path(), system.as_path()],
-            parse_marker,
-        )
-        .unwrap_err();
-        assert!(err.contains("SSL_CERT_FILE/SSL_CERT_DIR"), "err={err}");
-
-        // 2. Explicit multi-dir SSL_CERT_DIR loads only from the specified directories.
-        let extra_a = dir.path().join("extra_a");
-        let extra_b = dir.path().join("extra_b");
-        std::fs::create_dir_all(&extra_a).unwrap();
-        std::fs::create_dir_all(&extra_b).unwrap();
-        std::fs::write(extra_a.join("a.pem"), "CERT:override-a\n").unwrap();
-        std::fs::write(extra_b.join("b.pem"), "CERT:override-b\n").unwrap();
-        let joined = std::env::join_paths([&extra_a, &extra_b]).unwrap();
-        let mut from_dirs = load_android_ca_certs_from(
-            None,
-            Some(joined.as_os_str()),
-            Some(prefix.as_os_str()),
-            &[conscrypt.as_path(), system.as_path()],
-            parse_marker,
-        )
-        .unwrap();
-        from_dirs.sort();
-        assert_eq!(from_dirs, vec!["override-a", "override-b"]);
-
-        // 3. Without overrides, Termux $PREFIX/etc/tls/cert.pem takes precedence.
-        let from_prefix = load_android_ca_certs_from(
-            None,
-            None,
-            Some(prefix.as_os_str()),
-            &[conscrypt.as_path(), system.as_path()],
-            parse_marker,
-        )
-        .unwrap();
-        assert_eq!(from_prefix, vec!["termux"]);
-
-        // 4. Without Termux bundle, Conscrypt takes precedence over legacy /system and skips subdirs/bad files.
-        let from_conscrypt = load_android_ca_certs_from(
-            None,
-            None,
-            None,
-            &[conscrypt.as_path(), system.as_path()],
-            parse_marker,
-        )
-        .unwrap();
-        assert_eq!(from_conscrypt, vec!["conscrypt"]);
-
-        // 5. When Conscrypt is empty/missing, falls back to legacy /system cacerts.
-        let missing = dir.path().join("missing_conscrypt");
-        let from_system = load_android_ca_certs_from(
-            None,
-            None,
-            None,
-            &[missing.as_path(), system.as_path()],
-            parse_marker,
-        )
-        .unwrap();
-        assert_eq!(from_system, vec!["system"]);
-
-        // 6. Zero certificates anywhere fails closed.
-        let none_err =
-            load_android_ca_certs_from(None, None, None, &[missing.as_path()], parse_marker)
-                .unwrap_err();
-        assert!(none_err.contains("Android/Termux"), "err={none_err}");
+        let joined = std::env::join_paths([&conscrypt, &system]).unwrap();
+        assert_eq!(
+            load_override(None, Some(joined.as_os_str())).unwrap().len(),
+            3
+        );
+        std::fs::write(&termux_bundle, format!("{INVALID}{CERT}")).unwrap();
+        assert_eq!(
+            load_override(Some(termux_bundle.as_os_str()), Some(joined.as_os_str()))
+                .unwrap()
+                .len(),
+            4
+        );
+        std::fs::write(&termux_bundle, INVALID).unwrap();
+        std::fs::write(&system_cert, INVALID).unwrap();
+        let err = load_default().unwrap_err();
+        assert!(err.contains("Android/Termux"), "{err}");
     }
 }

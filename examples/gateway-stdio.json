@@ -1,7 +1,7 @@
 {
   "listen": "127.0.0.1:8080",
   "public_url": "https://mcp.example.com",
-  "state_path": "/var/lib/oauth2-mcp-gateway/state.json",
+  "state_path": "./state/state.json",
   "oauth": {
     "owner_password_hash": "${OWNER_PASSWORD_HASH}",
     "scopes": ["mcp"]

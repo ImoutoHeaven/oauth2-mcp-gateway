@@ -26,6 +26,8 @@ export UPSTREAM_BEARER_TOKEN_2='upstream-token-b'
 ./target/release/oauth2-mcp-gateway serve -c gateway.json
 ```
 
+The examples store state in `./state/state.json` alongside the config. Use a dedicated directory: on Unix the gateway tightens an existing owned parent to `0700` and refuses sticky or group/world-writable parents.
+
 Both `check` and `serve` accept `-c <path>` or `--config <path>`. `OAUTH2_MCP_GATEWAY_CONFIG` sets the default config path (`gateway.json`) when the flag is omitted. `SIGINT` (and `SIGTERM` on Unix) drains active HTTP connections and terminates managed `stdio` child process trees before exit.
 
 ## Configuration
