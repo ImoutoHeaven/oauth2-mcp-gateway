@@ -5717,7 +5717,7 @@ stop_flag = True
 }
 
 #[tokio::test]
-async fn stdio_pressure_admission_protects_recent_cross_grant_inflight_and_handshakes() {
+async fn stdio_pressure_admission_protects_cross_grant_inflight_and_handshakes() {
     let tmp = TempDir::new().unwrap();
     let script = tmp.path().join("protected_stdio_mock.py");
     std::fs::write(
@@ -5767,7 +5767,7 @@ for raw in sys.stdin:
     )
     .unwrap();
 
-    // Part A: recent (< pressure_idle), cross-grant, active_requests > 0, and re-initialize guard.
+    // Check established sessions before testing handshakes.
     {
         let stdio_up = Arc::new(
             StdioUpstream::with_limits(
@@ -5847,12 +5847,7 @@ for raw in sys.stdin:
             .to_owned();
         let _ = r2.into_body().collect().await.unwrap();
 
-        // 1. Recent (< 120 ms) same-grant sessions must NOT be evicted -> 503.
-        let r_recent = send_init("grant-a", 3).await;
-        assert_eq!(r_recent.status(), StatusCode::SERVICE_UNAVAILABLE);
-        let _ = r_recent.into_body().collect().await.unwrap();
-
-        // 2. Duplicate initialize on an established session returns 400 without corrupting active_requests.
+        // Duplicate initialize must not corrupt the active request count.
         let dup_init = client
             .request(
                 Request::builder()
@@ -5871,13 +5866,13 @@ for raw in sys.stdin:
         assert_eq!(dup_init.status(), StatusCode::BAD_REQUEST);
         let _ = dup_init.into_body().collect().await.unwrap();
 
-        // 3. After >= 120 ms, a DIFFERENT grant ("grant-b") still gets 503 and cannot evict grant-a's sessions.
+        // A different grant cannot evict even idle sessions.
         tokio::time::sleep(Duration::from_millis(145)).await;
         let r_other_grant = send_init("grant-b", 4).await;
         assert_eq!(r_other_grant.status(), StatusCode::SERVICE_UNAVAILABLE);
         let _ = r_other_grant.into_body().collect().await.unwrap();
 
-        // 4. Start long calls on both sid1 and sid2; even after >= 120 ms, active_requests > 0 protects both -> 503.
+        // Both sessions stay protected while their requests are in flight.
         let ready1 = tmp.path().join("hold_r1");
         let rel1 = tmp.path().join("hold_rel1");
         let ready2 = tmp.path().join("hold_r2");

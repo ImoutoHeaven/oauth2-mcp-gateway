@@ -2172,6 +2172,18 @@ fn is_routine_gc_candidate(sess: &StdioSession, now_ms: u64, idle_limit_ms: u64)
                 >= idle_limit_ms)
 }
 
+fn is_pressure_eviction_candidate(
+    sess: &StdioSession,
+    grant_id: &str,
+    now_ms: u64,
+    pressure_ms: u64,
+) -> bool {
+    constant_time_eq_str(&sess.grant_id, grant_id)
+        && sess.alive.load(Ordering::Acquire)
+        && sess.active_requests.load(Ordering::Acquire) == 0
+        && now_ms.saturating_sub(sess.last_client_active_ms.load(Ordering::Acquire)) >= pressure_ms
+}
+
 async fn reap_sessions(
     inner: &Arc<StdioInner>,
     sessions: Vec<Arc<StdioSession>>,
@@ -2248,12 +2260,7 @@ async fn acquire_slot(inner: &Arc<StdioInner>, grant_id: &str) -> Option<SlotRes
                         .sessions
                         .iter()
                         .filter(|(_, sess)| {
-                            constant_time_eq_str(&sess.grant_id, grant_id)
-                                && sess.alive.load(Ordering::Acquire)
-                                && sess.active_requests.load(Ordering::Acquire) == 0
-                                && now_ms.saturating_sub(
-                                    sess.last_client_active_ms.load(Ordering::Acquire),
-                                ) >= pressure_ms
+                            is_pressure_eviction_candidate(sess, grant_id, now_ms, pressure_ms)
                         })
                         .min_by_key(|(_, sess)| {
                             (
@@ -4976,6 +4983,20 @@ mod tests {
             job: Mutex::new(None),
             epoch: Instant::now(),
         })
+    }
+
+    #[test]
+    fn pressure_eviction_keeps_recent_same_grant_session_until_idle_boundary() {
+        let session = request_test_session(&ByteBudget::new(4096));
+        session.last_client_active_ms.store(20, Ordering::Release);
+        for (now_ms, expected) in [(139, false), (140, true), (141, true)] {
+            assert_eq!(
+                is_pressure_eviction_candidate(&session, "g", now_ms, 120),
+                expected,
+                "session age: {} ms; eviction threshold: 120 ms",
+                now_ms - 20,
+            );
+        }
     }
 
     struct GatedNotificationWriter {
