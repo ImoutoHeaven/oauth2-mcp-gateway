@@ -670,6 +670,15 @@ impl HttpUpstream {
     }
 
     pub async fn handle_mcp(&self, req: Request<Incoming>, token: &VerifiedToken) -> HttpReply {
+        self.handle_mcp_if_active(req, token, || true).await
+    }
+
+    pub(crate) async fn handle_mcp_if_active(
+        &self,
+        req: Request<Incoming>,
+        token: &VerifiedToken,
+        active: impl FnOnce() -> bool,
+    ) -> HttpReply {
         let method = req.method().clone();
         if !matches!(method, Method::POST | Method::GET | Method::DELETE) {
             return method_not_allowed("POST, GET, DELETE");
@@ -745,6 +754,11 @@ impl HttpUpstream {
             );
             (epoch, cancel, session_cancel, binding_id, guard)
         };
+
+        // Earlier revokes are visible here. Later ones cancel the registered stream.
+        if !active() {
+            return close_empty_reply(StatusCode::SERVICE_UNAVAILABLE);
+        }
 
         let (parts, incoming) = req.into_parts();
         let body_bytes = tokio::select! {

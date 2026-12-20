@@ -1,7 +1,9 @@
 use crate::config::{GatewayConfig, UpstreamSettings, is_loopback_host};
 use crate::crypto::{sha256_bytes, zeroize_bytes};
 use crate::oauth::OAuthEngine;
-use crate::types::{HttpReply, ReplyBody, empty_body, json_reply, method_not_allowed};
+use crate::types::{
+    HttpReply, ReplyBody, VerifiedToken, empty_body, json_reply, method_not_allowed,
+};
 use crate::upstream_http::{HttpUpstream, close_empty_reply, is_safe_request_path};
 use crate::upstream_stdio::StdioUpstream;
 use bytes::Bytes;
@@ -84,6 +86,19 @@ enum UpstreamRuntime {
 }
 
 impl UpstreamRuntime {
+    async fn handle_mcp(
+        &self,
+        req: Request<Incoming>,
+        token: &VerifiedToken,
+        oauth: &OAuthEngine,
+    ) -> HttpReply {
+        let active = || oauth.is_grant_active(&token.grant_id);
+        match self {
+            Self::Http(http) => http.handle_mcp_if_active(req, token, active).await,
+            Self::Stdio(stdio) => stdio.handle_mcp_if_active(req, token, active).await,
+        }
+    }
+
     async fn terminate_grant(&self, grant_id: &str) {
         match self {
             Self::Http(http) => http.terminate_grant(grant_id).await,
@@ -493,6 +508,8 @@ pub async fn serve_with_listeners(
     connections.abort_all();
     while connections.join_next().await.is_some() {}
 
+    // A detached commit can still enqueue a revoke after its connection exits.
+    oauth.drain_commits().await;
     let pending_revokes: Vec<JoinHandle<()>> =
         std::mem::take(&mut *revoke_tasks.lock().unwrap_or_else(|p| p.into_inner()));
     for jh in pending_revokes {
@@ -666,10 +683,7 @@ async fn route_request(
             Ok(tok) => tok,
             Err(challenge) => return oauth.unauthorized_reply(challenge),
         };
-        return match upstream {
-            UpstreamRuntime::Http(http_up) => http_up.handle_mcp(req, &token).await,
-            UpstreamRuntime::Stdio(stdio_up) => stdio_up.handle_mcp(req, &token).await,
-        };
+        return upstream.handle_mcp(req, &token, oauth).await;
     }
 
     close_empty_reply(StatusCode::NOT_FOUND)
@@ -744,6 +758,101 @@ fn is_allowed_origin(headers: &HeaderMap, public_url: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn completed_revoke_blocks_late_http_and_stdio_requests() {
+        use crate::config::StdioUpstreamSettings;
+        use crate::crypto::PasswordVerifier;
+        use crate::types::bytes_body;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let config = GatewayConfig::from_json_str(
+            &json!({
+                "listen": "127.0.0.1:0",
+                "public_url": "https://mcp.example.com",
+                "state_path": "state/state.json",
+                "oauth": {
+                    "owner_password_hash": PasswordVerifier::from_plaintext_with_iterations(
+                        "owner-test-password", 10_000
+                    ).unwrap().encode()
+                },
+                "upstream": {
+                    "transport": "http",
+                    "url": format!("http://{}/mcp", listener.local_addr().unwrap()),
+                    "bearer_tokens": ["test-upstream-token"]
+                }
+            })
+            .to_string(),
+            tmp.path(),
+        )
+        .unwrap();
+        let UpstreamSettings::Http(settings) = &config.upstream else {
+            unreachable!()
+        };
+        let http = HttpUpstream::new(settings.clone()).unwrap();
+        let stdio = StdioUpstream::new(StdioUpstreamSettings {
+            command: "nonexistent-should-not-spawn".into(),
+            args: vec![],
+            env: Default::default(),
+            cwd: None,
+            max_sessions: 1,
+            session_idle_secs: 30,
+        })
+        .unwrap();
+        let token = VerifiedToken {
+            grant_id: "g".into(),
+            client_id: "client".into(),
+            pool_slot: 0,
+            scopes: vec!["mcp".into()],
+            resource: config.mcp_resource_url(),
+        };
+        let oauth = OAuthEngine::open(Arc::new(config)).unwrap();
+
+        for up in [
+            UpstreamRuntime::Http(Arc::new(http)),
+            UpstreamRuntime::Stdio(Arc::new(stdio)),
+        ] {
+            // The request holds a token verified before grant cleanup completed.
+            up.terminate_grant(&token.grant_id).await;
+            for method in ["initialize", "tools/list", "server/discover"] {
+                let (client_io, server_io) = tokio::io::duplex(4096);
+                let service = service_fn(|req| async {
+                    Ok::<_, Infallible>(up.handle_mcp(req, &token, &oauth).await)
+                });
+                let server = http1::Builder::new()
+                    .keep_alive(false)
+                    .serve_connection(TokioIo::new(server_io), service);
+                let client = async {
+                    let (mut sender, conn) =
+                        hyper::client::conn::http1::handshake(TokioIo::new(client_io))
+                            .await
+                            .unwrap();
+                    let conn = tokio::spawn(conn);
+                    let req = Request::post("/mcp")
+                        .header(header::CONTENT_TYPE, "application/json")
+                        .body(bytes_body(json!({
+                            "jsonrpc": "2.0", "method": method, "id": 1,
+                            "params": {"_meta": {"io.modelcontextprotocol/protocolVersion": "2026-07-28"}}
+                        }).to_string())).unwrap();
+                    let response = sender.send_request(req).await.unwrap();
+                    assert_eq!(
+                        response.status(),
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        "{method}"
+                    );
+                    response.into_body().collect().await.unwrap();
+                    conn.await.unwrap().unwrap();
+                };
+                tokio::select! {
+                    _ = listener.accept() => panic!("request reached HTTP upstream"),
+                    () = async { tokio::join!(server, client).0.unwrap(); } => {},
+                    _ = tokio::time::sleep(Duration::from_secs(5)) => panic!("dispatch stalled"),
+                }
+            }
+            up.shutdown().await;
+        }
+    }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn wait_for_conn_idle_wakes_when_in_flight_drops_to_zero() {

@@ -1283,10 +1283,19 @@ impl StdioUpstream {
     }
 
     pub async fn handle_mcp(&self, req: Request<Incoming>, token: &VerifiedToken) -> HttpReply {
+        self.handle_mcp_if_active(req, token, || true).await
+    }
+
+    pub(crate) async fn handle_mcp_if_active(
+        &self,
+        req: Request<Incoming>,
+        token: &VerifiedToken,
+        active: impl FnOnce() -> bool,
+    ) -> HttpReply {
         match *req.method() {
             Method::GET => method_not_allowed("POST, DELETE"),
             Method::DELETE => self.handle_delete(req.headers(), token).await,
-            Method::POST => self.handle_post(req, token).await,
+            Method::POST => self.handle_post(req, token, active).await,
             _ => method_not_allowed("POST, DELETE"),
         }
     }
@@ -1397,7 +1406,12 @@ impl StdioUpstream {
             .expect("valid 200 reply")
     }
 
-    async fn handle_post(&self, req: Request<Incoming>, token: &VerifiedToken) -> HttpReply {
+    async fn handle_post(
+        &self,
+        req: Request<Incoming>,
+        token: &VerifiedToken,
+        active: impl FnOnce() -> bool,
+    ) -> HttpReply {
         match check_content_length_limit(req.headers(), MAX_MCP_BODY_BYTES as u64) {
             ContentLengthCheck::Ok => {}
             ContentLengthCheck::Invalid => return close_empty_reply(StatusCode::BAD_REQUEST),
@@ -1548,19 +1562,19 @@ impl StdioUpstream {
 
         if method == Some("initialize") {
             return self
-                .handle_initialize(&parts.headers, token, payload, req_id)
+                .handle_initialize(&parts.headers, token, payload, req_id, active)
                 .await;
         }
 
         if method == Some(SERVER_DISCOVER_METHOD) {
             return self
-                .handle_server_discover(&parts.headers, token, payload, obj, req_id)
+                .handle_server_discover(&parts.headers, token, payload, obj, req_id, active)
                 .await;
         }
 
         if detect_sessionless_version(&parts.headers, obj).is_some() {
             return self
-                .handle_sessionless(&parts.headers, token, payload, method, req_id)
+                .handle_sessionless(&parts.headers, token, payload, method, req_id, active)
                 .await;
         }
 
@@ -1573,12 +1587,48 @@ impl StdioUpstream {
         )
     }
 
+    async fn spawn_session(
+        &self,
+        token: &VerifiedToken,
+        active: impl FnOnce() -> bool,
+    ) -> Result<(Arc<StdioSession>, EphemeralGuard, u64), (StatusCode, String)> {
+        let start_epoch = {
+            let tbl = self.inner.table.lock().unwrap_or_else(|p| p.into_inner());
+            tbl.grant_epoch(&token.grant_id)
+        };
+        let Some(reservation) = acquire_slot(&self.inner, &token.grant_id).await else {
+            return Err((
+                StatusCode::SERVICE_UNAVAILABLE,
+                "session limit reached".into(),
+            ));
+        };
+
+        // A revoke may have finished while we read the body or waited for a slot.
+        // The epoch check at registration covers revokes after this point.
+        if !active() {
+            return Err((
+                StatusCode::SERVICE_UNAVAILABLE,
+                "grant no longer active".into(),
+            ));
+        }
+        let (session, guard) = StdioSession::spawn(
+            &self.inner,
+            token.grant_id.clone(),
+            start_epoch,
+            reservation,
+        )
+        .await
+        .map_err(|err| (StatusCode::BAD_GATEWAY, err))?;
+        Ok((session, guard, start_epoch))
+    }
+
     async fn handle_initialize(
         &self,
         headers: &HeaderMap,
         token: &VerifiedToken,
         payload: &Value,
         req_id: Option<&Value>,
+        active: impl FnOnce() -> bool,
     ) -> HttpReply {
         let Some(id) = req_id else {
             return jsonrpc_error_reply(
@@ -1590,38 +1640,10 @@ impl StdioUpstream {
             );
         };
 
-        let start_epoch = {
-            let tbl = self.inner.table.lock().unwrap_or_else(|p| p.into_inner());
-            tbl.grant_epoch(&token.grant_id)
-        };
-
-        let Some(reservation) = acquire_slot(&self.inner, &token.grant_id).await else {
-            return jsonrpc_error_reply(
-                &self.inner.budget,
-                StatusCode::SERVICE_UNAVAILABLE,
-                id,
-                -32000,
-                "session limit reached",
-            );
-        };
-
-        let (session, mut ephemeral) = match StdioSession::spawn(
-            &self.inner,
-            token.grant_id.clone(),
-            start_epoch,
-            reservation,
-        )
-        .await
-        {
-            Ok(pair) => pair,
-            Err(err) => {
-                return jsonrpc_error_reply(
-                    &self.inner.budget,
-                    StatusCode::BAD_GATEWAY,
-                    id,
-                    -32000,
-                    &err,
-                );
+        let (session, mut ephemeral, start_epoch) = match self.spawn_session(token, active).await {
+            Ok(spawned) => spawned,
+            Err((status, msg)) => {
+                return jsonrpc_error_reply(&self.inner.budget, status, id, -32000, &msg);
             }
         };
 
@@ -1938,6 +1960,7 @@ impl StdioUpstream {
         payload: &Value,
         method: Option<&str>,
         req_id: Option<&Value>,
+        active: impl FnOnce() -> bool,
     ) -> HttpReply {
         let err_id = req_id.unwrap_or(&Value::Null);
         let is_events_stream = method == Some(EVENTS_STREAM_METHOD) && req_id.is_some();
@@ -1950,38 +1973,10 @@ impl StdioUpstream {
                 "events/stream requires Accept: text/event-stream",
             );
         }
-        let start_epoch = {
-            let tbl = self.inner.table.lock().unwrap_or_else(|p| p.into_inner());
-            tbl.grant_epoch(&token.grant_id)
-        };
-
-        let Some(reservation) = acquire_slot(&self.inner, &token.grant_id).await else {
-            return jsonrpc_error_reply(
-                &self.inner.budget,
-                StatusCode::SERVICE_UNAVAILABLE,
-                err_id,
-                -32000,
-                "session limit reached",
-            );
-        };
-
-        let (session, mut ephemeral) = match StdioSession::spawn(
-            &self.inner,
-            token.grant_id.clone(),
-            start_epoch,
-            reservation,
-        )
-        .await
-        {
-            Ok(pair) => pair,
-            Err(err) => {
-                return jsonrpc_error_reply(
-                    &self.inner.budget,
-                    StatusCode::BAD_GATEWAY,
-                    err_id,
-                    -32000,
-                    &err,
-                );
+        let (session, mut ephemeral, _) = match self.spawn_session(token, active).await {
+            Ok(spawned) => spawned,
+            Err((status, msg)) => {
+                return jsonrpc_error_reply(&self.inner.budget, status, err_id, -32000, &msg);
             }
         };
 
@@ -2085,6 +2080,7 @@ impl StdioUpstream {
         payload: &Value,
         obj: &serde_json::Map<String, Value>,
         req_id: Option<&Value>,
+        active: impl FnOnce() -> bool,
     ) -> HttpReply {
         let Some(id) = req_id else {
             return jsonrpc_error_reply(
@@ -2173,6 +2169,7 @@ impl StdioUpstream {
             payload,
             Some(SERVER_DISCOVER_METHOD),
             Some(id),
+            active,
         )
         .await
     }
@@ -2311,11 +2308,28 @@ fn spawn_reap_task(
 async fn reap_failed_windows_spawn(
     inner: &Arc<StdioInner>,
     grant_id: &str,
-    mut child: Child,
+    child: Child,
     job: WindowsJobObject,
     reservation: SlotReservation,
 ) {
-    let term_guard = reservation.into_terminating();
+    let _ = reap_windows_child(
+        inner,
+        grant_id,
+        child,
+        Some(job),
+        reservation.into_terminating(),
+    )
+    .await;
+}
+
+#[cfg(windows)]
+async fn reap_windows_child<T: Send + 'static>(
+    inner: &Arc<StdioInner>,
+    grant_id: &str,
+    mut child: Child,
+    job: Option<WindowsJobObject>,
+    slot: T,
+) -> Result<T, String> {
     #[cfg(test)]
     let gate = inner.failed_spawn_reap_gate.lock().unwrap().take();
     let (done, waited) = oneshot::channel();
@@ -2328,9 +2342,12 @@ async fn reap_failed_windows_spawn(
             let _ = entered.send(());
             let _ = resume.await;
         }
-        let _ = child.wait().await;
-        drop(term_guard);
-        let _ = done.send(());
+        let result = child
+            .wait()
+            .await
+            .map(|_| slot)
+            .map_err(|err| format!("failed to reap upstream process: {err}"));
+        let _ = done.send(result);
     });
     {
         let mut bg = inner
@@ -2340,7 +2357,9 @@ async fn reap_failed_windows_spawn(
         bg.retain(|(_, h)| !h.is_finished());
         bg.push((grant_id.to_owned(), jh));
     }
-    let _ = waited.await;
+    waited
+        .await
+        .map_err(|_| "upstream process reaper stopped".to_owned())?
 }
 
 struct EphemeralGuard {
@@ -2799,29 +2818,31 @@ impl StdioSession {
                 #[cfg(feature = "legacy-windows")]
                 {
                     if raw_code == Some(access_denied) {
-                        // Terminate and reap the first suspended child before retrying.
-                        let _ = child.start_kill();
-                        let _ = child.wait().await;
-                        let mut need_fallback = false;
-                        match build_cmd(
+                        reservation =
+                            reap_windows_child(inner, &grant_id, child, None, reservation).await?;
+                        let breakaway = match build_cmd(
                             windows_sys::Win32::System::Threading::CREATE_BREAKAWAY_FROM_JOB,
                         )
                         .spawn()
                         {
-                            Ok(mut breakaway_child) => match job.assign_raw(&breakaway_child) {
-                                Ok(()) => {
-                                    child = breakaway_child;
-                                }
+                            Ok(attempt) => match job.assign_raw(&attempt) {
+                                Ok(()) => Some(attempt),
                                 Err((bw_code, _)) if bw_code == Some(access_denied) => {
-                                    let _ = breakaway_child.start_kill();
-                                    let _ = breakaway_child.wait().await;
-                                    need_fallback = true;
+                                    reservation = reap_windows_child(
+                                        inner,
+                                        &grant_id,
+                                        attempt,
+                                        None,
+                                        reservation,
+                                    )
+                                    .await?;
+                                    None
                                 }
                                 Err((_, bw_msg)) => {
                                     reap_failed_windows_spawn(
                                         inner,
                                         &grant_id,
-                                        breakaway_child,
+                                        attempt,
                                         job,
                                         reservation,
                                     )
@@ -2829,50 +2850,35 @@ impl StdioSession {
                                     return Err(bw_msg);
                                 }
                             },
-                            Err(e) if e.raw_os_error() == Some(access_denied) => {
-                                need_fallback = true;
-                            }
+                            Err(e) if e.raw_os_error() == Some(access_denied) => None,
                             Err(e) => {
-                                drop(job);
-                                let _ = reservation.into_terminating();
                                 return Err(format!(
                                     "failed to spawn upstream process with breakaway: {e}"
                                 ));
                             }
-                        }
-                        if need_fallback {
-                            match build_cmd(0).spawn() {
-                                Ok(fallback_child) => {
-                                    match WindowsJobObject::create_toolhelp_fallback(
-                                        &fallback_child,
-                                    ) {
-                                        Ok(fallback_job) => {
-                                            drop(job);
-                                            job = fallback_job;
-                                            child = fallback_child;
-                                        }
-                                        Err(fb_err) => {
-                                            reap_failed_windows_spawn(
-                                                inner,
-                                                &grant_id,
-                                                fallback_child,
-                                                job,
-                                                reservation,
-                                            )
-                                            .await;
-                                            return Err(fb_err);
-                                        }
-                                    }
+                        };
+                        child = if let Some(assigned) = breakaway {
+                            assigned
+                        } else {
+                            let fallback = build_cmd(0).spawn().map_err(|e| {
+                                format!("failed to spawn upstream process (ToolHelpFallback): {e}")
+                            })?;
+                            job = match WindowsJobObject::create_toolhelp_fallback(&fallback) {
+                                Ok(fallback_job) => fallback_job,
+                                Err(err) => {
+                                    reap_failed_windows_spawn(
+                                        inner,
+                                        &grant_id,
+                                        fallback,
+                                        job,
+                                        reservation,
+                                    )
+                                    .await;
+                                    return Err(err);
                                 }
-                                Err(e) => {
-                                    drop(job);
-                                    let _ = reservation.into_terminating();
-                                    return Err(format!(
-                                        "failed to spawn upstream process (ToolHelpFallback): {e}"
-                                    ));
-                                }
-                            }
-                        }
+                            };
+                            fallback
+                        };
                     } else {
                         reap_failed_windows_spawn(inner, &grant_id, child, job, reservation).await;
                         return Err(msg);
@@ -5718,6 +5724,7 @@ with open(sys.argv[1], "w", encoding="utf-8") as log:
                 &payload,
                 Some("notifications/roots/list_changed"),
                 None,
+                || true,
             ),
         )
         .await
@@ -7126,6 +7133,53 @@ time.sleep(120)
             assert_empty(&up);
         }
 
+        #[cfg(feature = "legacy-windows")]
+        #[tokio::test]
+        async fn denied_assignment_retry_keeps_reservation_until_child_is_reaped() {
+            use windows_sys::Win32::System::Threading::CREATE_SUSPENDED;
+
+            for cancelled in [true, false] {
+                let dir = tempfile::tempdir().unwrap();
+                let up = upstream(dir.path());
+                let slot = acquire_slot(&up.inner, "g").await.unwrap();
+                let child = Command::new("cmd.exe")
+                    .args(["/d", "/c", "exit 0"])
+                    .creation_flags(CREATE_SUSPENDED)
+                    .kill_on_drop(true)
+                    .spawn()
+                    .unwrap();
+                let process = process_handle(child.id().unwrap());
+                let (entered, waiting) = oneshot::channel();
+                let (resume, gate) = oneshot::channel();
+                *up.inner.failed_spawn_reap_gate.lock().unwrap() = Some((entered, gate));
+                let mut retry = Box::pin(reap_windows_child(&up.inner, "g", child, None, slot));
+                tokio::select! {
+                    _ = &mut retry => panic!("reservation returned before wait"),
+                    signal = waiting => signal.unwrap(),
+                    _ = tokio::time::sleep(Duration::from_secs(5)) => panic!("reaper did not start"),
+                }
+                if cancelled {
+                    drop(retry);
+                    assert_eq!(up.inner.table.lock().unwrap().pending_spawns, 1);
+                    resume.send(()).unwrap();
+                } else {
+                    resume.send(()).unwrap();
+                    let returned = tokio::time::timeout(Duration::from_secs(5), retry)
+                        .await
+                        .unwrap()
+                        .unwrap();
+                    assert_exited(&process);
+                    assert_eq!(up.inner.table.lock().unwrap().reserved_slots, 1);
+                    drop(returned);
+                }
+                tokio::time::timeout(Duration::from_secs(5), up.shutdown())
+                    .await
+                    .unwrap();
+                assert_exited(&process);
+                assert_empty(&up);
+            }
+        }
+
         #[tokio::test]
         async fn failed_start_after_resume_also_reaps_descendants() {
             let dir = tempfile::tempdir().unwrap();
@@ -7321,6 +7375,7 @@ time.sleep(120)
                     &payload,
                     Some("events/stream"),
                     Some(&payload["id"]),
+                    || true,
                 )
                 .await;
             assert_eq!(reply.status(), StatusCode::NOT_ACCEPTABLE, "{bad_accept}");

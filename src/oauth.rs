@@ -28,6 +28,7 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::sync::Semaphore;
+use tokio_util::task::TaskTracker;
 use url::Url;
 
 const MAX_POST_BODY_BYTES: usize = 64 * 1024;
@@ -61,6 +62,7 @@ type RevokeHook = Arc<dyn Fn(&str) + Send + Sync>;
 
 pub struct OAuthEngine {
     core: Arc<EngineCore>,
+    commits: TaskTracker,
 }
 
 struct EngineCore {
@@ -418,6 +420,7 @@ impl OAuthEngine {
             state.record_consumed_code(h, gid, exp);
         }
         Ok(Arc::new(Self {
+            commits: TaskTracker::new(),
             core: Arc::new(EngineCore {
                 config,
                 store,
@@ -459,6 +462,11 @@ impl OAuthEngine {
                     .is_some_and(|rt| rt.expires_at > now))
     }
 
+    pub(crate) async fn drain_commits(&self) {
+        self.commits.close();
+        self.commits.wait().await;
+    }
+
     async fn run_uncancellable<F, Fut>(&self, f: F) -> HttpReply
     where
         F: FnOnce(Arc<EngineCore>) -> Fut + Send + 'static,
@@ -466,7 +474,7 @@ impl OAuthEngine {
     {
         let core = Arc::clone(&self.core);
         // Detached task finishes state commit and fsync even if client drops TCP mid-request.
-        let handle = tokio::spawn(async move {
+        let handle = self.commits.spawn(async move {
             let _persist_guard = Arc::clone(&core.persist_lock).lock_owned().await;
             let reply = f(core).await;
             drop(_persist_guard);
@@ -3611,33 +3619,75 @@ mod tests {
             .unwrap()
     }
 
+    fn test_config(path: &std::path::Path) -> GatewayConfig {
+        let owner_hash =
+            PasswordVerifier::from_plaintext_with_iterations("owner-test-password", 10_000)
+                .unwrap()
+                .encode();
+        GatewayConfig::from_json_str(
+            &json!({
+                "listen": "127.0.0.1:0",
+                "public_url": "https://mcp.example.com",
+                "state_path": "state/state.json",
+                "oauth": {
+                    "owner_password_hash": owner_hash,
+                    "max_registered_clients": 16
+                },
+                "upstream": {
+                    "transport": "http",
+                    "url": "http://127.0.0.1:9090/mcp",
+                    "bearer_tokens": ["test-upstream-token"]
+                }
+            })
+            .to_string(),
+            path,
+        )
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn shutdown_drains_detached_commits_before_collecting_revokes() {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let tmp = tempfile::TempDir::new().unwrap();
+            let (revoke, mut revoked) = tokio::sync::mpsc::unbounded_channel();
+            let engine = OAuthEngine::open_with_revoke_hook(
+                Arc::new(test_config(tmp.path())),
+                Arc::new(move |grant| revoke.send(grant.to_owned()).unwrap()),
+            )
+            .unwrap();
+            let (started, entered) = oneshot::channel();
+            let (resume, paused) = oneshot::channel();
+            let request = Arc::clone(&engine);
+            let caller = tokio::spawn(async move {
+                request
+                    .run_uncancellable(move |core| async move {
+                        started.send(()).unwrap();
+                        paused.await.unwrap();
+                        core.notify_revoke("g");
+                        empty_ok_reply()
+                    })
+                    .await
+            });
+            entered.await.unwrap();
+            caller.abort();
+            assert!(caller.await.unwrap_err().is_cancelled());
+
+            let mut drain = Box::pin(engine.drain_commits());
+            let poll = std::future::poll_fn(|cx| Poll::Ready(drain.as_mut().poll(cx))).await;
+            assert!(poll.is_pending());
+            resume.send(()).unwrap();
+            drain.await;
+            assert_eq!(revoked.try_recv().unwrap(), "g");
+        })
+        .await
+        .unwrap();
+    }
+
     #[tokio::test]
     async fn authorize_get_is_stateless_and_post_rejects_evicted_client() {
         tokio::time::timeout(Duration::from_secs(10), async {
             let tmp = tempfile::TempDir::new().unwrap();
-            let owner_hash =
-                PasswordVerifier::from_plaintext_with_iterations("owner-test-password", 10_000)
-                    .unwrap()
-                    .encode();
-            let config = GatewayConfig::from_json_str(
-                &json!({
-                    "listen": "127.0.0.1:0",
-                    "public_url": "https://mcp.example.com",
-                    "state_path": "state/state.json",
-                    "oauth": {
-                        "owner_password_hash": owner_hash,
-                        "max_registered_clients": 16
-                    },
-                    "upstream": {
-                        "transport": "http",
-                        "url": "http://127.0.0.1:9090/mcp",
-                        "bearer_tokens": ["test-upstream-token"]
-                    }
-                })
-                .to_string(),
-                tmp.path(),
-            )
-            .unwrap();
+            let config = test_config(tmp.path());
             let engine = OAuthEngine::open(Arc::new(config)).unwrap();
             let mut clients = Vec::new();
             for _ in 0..16 {
