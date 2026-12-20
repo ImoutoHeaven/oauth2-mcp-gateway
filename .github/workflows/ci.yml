@@ -391,7 +391,7 @@ jobs:
               install -o smoke -g smoke -m 0755 target/x86_64-unknown-linux-musl/debug/oauth2-mcp-gateway /home/smoke/oauth2-mcp-gateway
               cd /home/smoke
               su-exec smoke ./oauth2-mcp-gateway --version | grep -Fq "$GATEWAY_SMOKE_VERSION"
-              printf "smoke-password\n" | su-exec smoke ./oauth2-mcp-gateway hash-password | grep -q "^pbkdf2-sha256\$"
+              printf "smoke-password\n" | su-exec smoke ./oauth2-mcp-gateway hash-password | grep -q "^pbkdf2-sha256[$]"
             '
 
       - name: install QEMU and enable KVM

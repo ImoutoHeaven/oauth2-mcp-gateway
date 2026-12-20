@@ -788,16 +788,28 @@ impl WindowsJobObject {
         Ok(Self::Job(job))
     }
 
+    #[cfg(test)]
     fn assign(&self, child: &Child) -> Result<(), String> {
         self.assign_raw(child).map_err(|e| e.1)
+    }
+
+    #[cfg(test)]
+    fn raw_handle(&self) -> windows_sys::Win32::Foundation::HANDLE {
+        match self {
+            Self::Job(job) => *job,
+            #[cfg(feature = "legacy-windows")]
+            Self::ToolHelpFallback { .. } => std::ptr::null_mut(),
+        }
     }
 
     fn assign_raw(&self, child: &Child) -> Result<(), (Option<i32>, String)> {
         use windows_sys::Win32::Foundation::HANDLE;
         use windows_sys::Win32::System::JobObjects::AssignProcessToJobObject;
 
-        let Self::Job(job) = self else {
-            return Ok(());
+        let job = match self {
+            Self::Job(job) => job,
+            #[cfg(feature = "legacy-windows")]
+            Self::ToolHelpFallback { .. } => return Ok(()),
         };
         let raw_handle = child
             .raw_handle()
@@ -2719,8 +2731,10 @@ impl StdioSession {
         expected_grant_epoch: u64,
         mut reservation: SlotReservation,
     ) -> Result<(Arc<Self>, EphemeralGuard), String> {
-        #[cfg(windows)]
+        #[cfg(all(windows, feature = "legacy-windows"))]
         let mut job = WindowsJobObject::create()?;
+        #[cfg(all(windows, not(feature = "legacy-windows")))]
+        let job = WindowsJobObject::create()?;
 
         let build_cmd = |_extra_flags: u32| {
             let mut cmd = Command::new(&inner.settings.command);
@@ -2764,19 +2778,17 @@ impl StdioSession {
         #[cfg(windows)]
         {
             let access_denied = windows_sys::Win32::Foundation::ERROR_ACCESS_DENIED as i32;
-            let assign_result = (|| -> Result<Option<(Option<i32>, String)>, String> {
-                #[cfg(test)]
-                if let Some(hook) = inner.spawn_hook.lock().unwrap().as_ref() {
-                    hook(WindowsSpawnStage::BeforeAssign, &job, &child)?;
-                }
-                match job.assign_raw(&child) {
-                    Ok(()) => Ok(None),
-                    Err(err) => Ok(Some(err)),
-                }
-            })();
+            #[cfg(test)]
+            let assign_hook_result = if let Some(hook) = inner.spawn_hook.lock().unwrap().as_ref() {
+                hook(WindowsSpawnStage::BeforeAssign, &job, &child)
+            } else {
+                Ok(())
+            };
+            #[cfg(not(test))]
+            let assign_hook_result: Result<(), String> = Ok(());
 
-            let assign_err = match assign_result {
-                Ok(err) => err,
+            let assign_err = match assign_hook_result {
+                Ok(()) => job.assign_raw(&child).err(),
                 Err(err) => {
                     reap_failed_windows_spawn(inner, &grant_id, child, job, reservation).await;
                     return Err(err);
@@ -2874,13 +2886,15 @@ impl StdioSession {
                 }
             }
 
-            let resumed = (|| {
-                #[cfg(test)]
-                if let Some(hook) = inner.spawn_hook.lock().unwrap().as_ref() {
-                    hook(WindowsSpawnStage::BeforeResume, &job, &child)?;
-                }
-                resume_windows_child(&child)
-            })();
+            #[cfg(test)]
+            let resume_hook_result = if let Some(hook) = inner.spawn_hook.lock().unwrap().as_ref() {
+                hook(WindowsSpawnStage::BeforeResume, &job, &child)
+            } else {
+                Ok(())
+            };
+            #[cfg(not(test))]
+            let resume_hook_result: Result<(), String> = Ok(());
+            let resumed = resume_hook_result.and_then(|()| resume_windows_child(&child));
             if let Err(err) = resumed {
                 reap_failed_windows_spawn(inner, &grant_id, child, job, reservation).await;
                 return Err(err);
@@ -6978,7 +6992,9 @@ time.sleep(120)
                 assert!(!marker.exists());
                 let mut in_job = 0;
                 assert_ne!(
-                    unsafe { IsProcessInJob(child.raw_handle().unwrap(), job.0, &mut in_job) },
+                    unsafe {
+                        IsProcessInJob(child.raw_handle().unwrap(), job.raw_handle(), &mut in_job)
+                    },
                     0
                 );
                 assert_eq!(in_job != 0, stage == WindowsSpawnStage::BeforeResume);
