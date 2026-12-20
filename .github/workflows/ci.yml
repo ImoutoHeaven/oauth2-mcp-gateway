@@ -620,7 +620,25 @@ jobs:
       - name: pull and verify Win7 SP1 CI image
         run: |
           set -euo pipefail
-          hf buckets cp "hf://${HF_OIDC_RESOURCE}/win7-sp1-ci.qcow2" ./win7-sp1-ci.qcow2
+          log=$(mktemp)
+          trap 'rm -f "$log"' EXIT
+          for attempt in 1 2 3 4; do
+            if hf buckets cp "hf://${HF_OIDC_RESOURCE}/win7-sp1-ci.qcow2" ./win7-sp1-ci.qcow2 >"$log" 2>&1; then
+              break
+            fi
+            if ! grep -Fq '429 Too Many Requests' "$log"; then
+              echo "::error::HF image download failed on attempt $attempt"
+              exit 1
+            fi
+            if [[ $attempt == 4 ]]; then
+              echo "::error::HF rate limit persisted after $attempt attempts"
+              exit 1
+            fi
+            rm -f ./win7-sp1-ci.qcow2
+            delay=$((30 * (1 << (attempt - 1)) + RANDOM % 20))
+            echo "HF rate limit on attempt $attempt, retrying in $delay seconds"
+            sleep "$delay"
+          done
           echo "${WIN7_IMAGE_SHA256}  win7-sp1-ci.qcow2" | sha256sum --check
 
       - name: run full legacy-windows suite and smoke on Win7 SP1

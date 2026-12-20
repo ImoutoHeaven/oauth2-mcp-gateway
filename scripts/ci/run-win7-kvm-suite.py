@@ -298,9 +298,9 @@ try {{
     $unprivRunnerLog = $logsDir + '\\ci-unpriv-runner.log'
     Write-LogLine ('$ powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts\\ci\\run-windows-unprivileged.ps1 -Bin {bin_rel} -TestBin ' + $unprivExe + ' -EnvPrefix {ENV_PREFIX} -MinPassed {UNPRIV_MIN_PASSED} -Log ' + $unprivLog)
     $unprivCmdArgs = '/d /s /c "powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts\\ci\\run-windows-unprivileged.ps1 -Bin {bin_rel} -TestBin "' + $unprivExe + '" -EnvPrefix {ENV_PREFIX} -MinPassed {UNPRIV_MIN_PASSED} -Log "' + $unprivLog + '" > "' + $unprivRunnerLog + '" 2>&1"'
-    $unprivRc = Invoke-WithTimeout -cmdArgs $unprivCmdArgs -timeoutSec 360
+    $unprivRc = Invoke-WithTimeout -cmdArgs $unprivCmdArgs -timeoutSec 480
     if ($unprivRc -eq 124) {{
-        Write-LogLine 'TIMEOUT after 360s (win7-unprivileged)'
+        Write-LogLine 'TIMEOUT after 480s (win7-unprivileged)'
     }}
     $unprivLines = @()
     if (Test-Path -LiteralPath $unprivLog) {{

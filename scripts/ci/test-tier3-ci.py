@@ -190,6 +190,7 @@ class Tier3GatewayTests(unittest.TestCase):
         self.assertIn(r"panicked at|test result: FAILED\.", script)
         self.assertIn(r"^test result: ok\. ([1-9][0-9]*) passed; 0 failed; 0 ignored;", script)
         self.assertIn("Test-CleanSummary $unprivLines 3", script)
+        self.assertIn("-cmdArgs $unprivCmdArgs -timeoutSec 480", script)
 
     def test_win7_audit_requires_each_returned_log(self):
         runner = _load_module("run_win7_kvm_suite", "run-win7-kvm-suite.py")
@@ -231,9 +232,17 @@ class Tier3GatewayTests(unittest.TestCase):
         self.assertIn("exit 0", ps1)
         self.assertIn("Get-LocalRecords 'Win32_UserProfile'", ps1)
         self.assertIn("Remove-TestProfile $sid", ps1)
+        self.assertIn("$item.LocalPath -ne $path", ps1)
+        self.assertIn("$unregistered -and $observed -and $directory", ps1)
+        self.assertIn("[System.IO.FileAttributes]::ReparsePoint", ps1)
+        self.assertIn("$timer.Elapsed.TotalSeconds -ge 90", ps1)
         self.assertIn("$contractCount -lt $MinPassed", ps1)
         self.assertIn("Assert-Fixture $stickyDir", ps1)
         self.assertIn("_UNPRIV_SID=$userSid", ps1)
+        for directory in ("roDir", "stickyDir"):
+            acl = next(line for line in ps1.splitlines() if f"'icacls.exe' @(${directory}," in line)
+            self.assertIn(":(OI)(CI)RX", acl)
+            self.assertIn("'/deny', \"*$($userSid):(OI)(CI)(WD,AD,WEA,WA)\"", acl)
 
     def test_unix_unprivileged_script_syntax(self):
         res = subprocess.run(["bash", "-n", str(CI / "run-unix-unprivileged.sh")], text=True, capture_output=True)

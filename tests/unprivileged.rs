@@ -730,8 +730,12 @@ async fn unprivileged_ordinary_lifecycle() {
 }
 
 fn assert_no_tmp_residue(dir: &Path) {
-    for entry in std::fs::read_dir(dir).unwrap() {
-        let name = entry.unwrap().file_name();
+    let entries =
+        std::fs::read_dir(dir).unwrap_or_else(|err| panic!("cannot list {}: {err}", dir.display()));
+    for entry in entries {
+        let name = entry
+            .unwrap_or_else(|err| panic!("cannot read entry in {}: {err}", dir.display()))
+            .file_name();
         let name = name.to_string_lossy();
         assert!(
             !name.contains(".tmp.") && !name.ends_with(".lock"),
@@ -750,6 +754,18 @@ fn unprivileged_permission_denied_and_no_residue() {
     let sticky_dir = PathBuf::from(required_env("GATEWAY_UNPRIV_STICKY_DIR"));
     let foreign_file = PathBuf::from(required_env("GATEWAY_UNPRIV_FOREIGN_FILE"));
     assert_current_identity(&expected_user);
+
+    #[cfg(windows)]
+    for dir in [&ro_dir, &sticky_dir] {
+        let error = std::fs::File::create_new(dir.join("state.json"))
+            .expect_err("the standard account must not be able to create state files here");
+        assert_eq!(
+            error.kind(),
+            std::io::ErrorKind::PermissionDenied,
+            "{}",
+            dir.display()
+        );
+    }
 
     // 1. Read-only directory
     let ro_state = ro_dir.join("state.json");
