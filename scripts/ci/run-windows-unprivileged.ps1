@@ -205,16 +205,40 @@ try {
     Invoke-Checked 'icacls.exe' @($fixturesDir, '/inheritance:r', '/grant:r', '*S-1-5-18:(OI)(CI)F', '*S-1-5-32-544:(OI)(CI)F', "*$($userSid):RX") 'icacls fixtures'
     Invoke-Checked 'icacls.exe' @($foreignDir, '/inheritance:r', '/grant:r', '*S-1-5-18:(OI)(CI)F', '*S-1-5-32-544:(OI)(CI)F', "*$($userSid):(OI)(CI)RX") 'icacls foreign-dir'
     Invoke-Checked 'icacls.exe' @($foreignFile, '/inheritance:r', '/grant:r', '*S-1-5-18:F', '*S-1-5-32-544:F') 'icacls foreign-dir/state.json'
-    Invoke-Checked 'icacls.exe' @($roDir, '/inheritance:r', '/grant:r', '*S-1-5-18:(OI)(CI)F', '*S-1-5-32-544:(OI)(CI)F', '/deny', "*$($userSid):(OI)(CI)W") 'icacls ro-dir'
+    Invoke-Checked 'icacls.exe' @($roDir, '/inheritance:r', '/grant:r', '*S-1-5-18:(OI)(CI)F', '*S-1-5-32-544:(OI)(CI)F', "*$($userSid):(OI)(CI)RX", '/deny', "*$($userSid):(OI)(CI)W") 'icacls ro-dir'
     Invoke-Checked 'icacls.exe' @($roFile, '/inheritance:r', '/grant:r', '*S-1-5-18:F', '*S-1-5-32-544:F', "*$($userSid):R") 'icacls ro-dir/sentinel.json'
-    Invoke-Checked 'icacls.exe' @($stickyDir, '/inheritance:r', '/grant:r', '*S-1-5-18:(OI)(CI)F', '*S-1-5-32-544:(OI)(CI)F', '/deny', "*$($userSid):(OI)(CI)W") 'icacls sticky-dir'
+    Invoke-Checked 'icacls.exe' @($stickyDir, '/inheritance:r', '/grant:r', '*S-1-5-18:(OI)(CI)F', '*S-1-5-32-544:(OI)(CI)F', "*$($userSid):(OI)(CI)RX", '/deny', "*$($userSid):(OI)(CI)W") 'icacls sticky-dir'
 
-    $runPath = $env:PATH
+    $sysRoot = $env:SystemRoot
+    if (-not $sysRoot) {
+        $sysRoot = 'C:\Windows'
+    }
+    $pathEntries = @(
+        (Join-Path $sysRoot 'System32'),
+        $sysRoot,
+        (Join-Path $sysRoot 'System32\Wbem'),
+        (Join-Path $sysRoot 'System32\WindowsPowerShell\v1.0')
+    )
     $pyEnvLine = ''
     $pyVar = [System.Environment]::GetEnvironmentVariable("${EnvPrefix}_TEST_PYTHON")
     if ($pyVar) {
         $pyEnvLine = "set `"${EnvPrefix}_TEST_PYTHON=$pyVar`""
+        if ([System.IO.Path]::IsPathRooted($pyVar)) {
+            $pyDir = [System.IO.Path]::GetDirectoryName($pyVar)
+            if ($pyDir -and ($pathEntries -notcontains $pyDir)) {
+                $pathEntries += $pyDir
+            }
+        }
+    } else {
+        $pyCmd = Get-Command python.exe -ErrorAction SilentlyContinue
+        if ($pyCmd -and $pyCmd.Definition -and [System.IO.Path]::IsPathRooted($pyCmd.Definition)) {
+            $pyDir = [System.IO.Path]::GetDirectoryName($pyCmd.Definition)
+            if ($pyDir -and ($pathEntries -notcontains $pyDir)) {
+                $pathEntries += $pyDir
+            }
+        }
     }
+    $runPath = $pathEntries -join ';'
 
     $cmdLines = @(
         '@echo off',
@@ -318,7 +342,15 @@ try {
         Invoke-Cleanup { Remove-Item -LiteralPath $policyDir -Recurse -Force }
     }
     if ($userCreated) {
-        Invoke-Cleanup { Invoke-Checked 'net.exe' @('user', $userName, '/delete') "delete $userName" }
+        Invoke-Cleanup {
+            Invoke-Checked 'net.exe' @('user', $userName, '/delete') "delete $userName"
+            $ErrorActionPreference = 'SilentlyContinue'
+            & net.exe user $userName 2>&1 | Out-Null
+            if ($LASTEXITCODE -eq 0) {
+                $script:cleanupFailed = $true
+                Write-Warning "FAIL: user $userName still exists after delete"
+            }
+        }
     }
 }
 if ($cleanupFailed) {

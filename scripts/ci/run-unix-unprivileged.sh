@@ -153,10 +153,8 @@ cp "$BIN_ABS" "$STAGE/bin/$BIN_NAME"
 cp "$TEST_BIN_ABS" "$STAGE/bin/unpriv-test"
 chmod 0755 "$STAGE/bin" "$STAGE/bin/$BIN_NAME" "$STAGE/bin/unpriv-test"
 
-FOREIGN_SENTINEL='{"foreign":"sentinel"}\n'
-RO_SENTINEL='{"ro":"sentinel"}\n'
-printf '%s' "$FOREIGN_SENTINEL" > "$STAGE/fixtures/foreign-dir/state.json"
-printf '%s' "$RO_SENTINEL" > "$STAGE/fixtures/ro-dir/sentinel.json"
+printf '%s\n' '{"foreign":"sentinel"}' > "$STAGE/fixtures/foreign-dir/state.json"
+printf '%s\n' '{"ro":"sentinel"}' > "$STAGE/fixtures/ro-dir/sentinel.json"
 chown -R 0:0 "$STAGE/fixtures"
 chmod 0755 "$STAGE/fixtures" "$STAGE/fixtures/foreign-dir"
 chmod 0600 "$STAGE/fixtures/foreign-dir/state.json"

@@ -815,10 +815,8 @@ impl WindowsJobObject {
 
     #[cfg(feature = "legacy-windows")]
     fn create_toolhelp_fallback(child: &Child) -> Result<Self, String> {
-        use windows_sys::Win32::Foundation::HANDLE;
-        use windows_sys::Win32::System::Threading::{
-            DUPLICATE_SAME_ACCESS, DuplicateHandle, GetCurrentProcess,
-        };
+        use windows_sys::Win32::Foundation::{DUPLICATE_SAME_ACCESS, DuplicateHandle, HANDLE};
+        use windows_sys::Win32::System::Threading::GetCurrentProcess;
 
         let raw_handle = child
             .raw_handle()
@@ -2792,6 +2790,7 @@ impl StdioSession {
                         // Terminate and reap the first suspended child before retrying.
                         let _ = child.start_kill();
                         let _ = child.wait().await;
+                        let mut need_fallback = false;
                         match build_cmd(
                             windows_sys::Win32::System::Threading::CREATE_BREAKAWAY_FROM_JOB,
                         )
@@ -2804,37 +2803,7 @@ impl StdioSession {
                                 Err((bw_code, _)) if bw_code == Some(access_denied) => {
                                     let _ = breakaway_child.start_kill();
                                     let _ = breakaway_child.wait().await;
-                                    match build_cmd(0).spawn() {
-                                        Ok(fallback_child) => {
-                                            match WindowsJobObject::create_toolhelp_fallback(
-                                                &fallback_child,
-                                            ) {
-                                                Ok(fallback_job) => {
-                                                    drop(job);
-                                                    job = fallback_job;
-                                                    child = fallback_child;
-                                                }
-                                                Err(fb_err) => {
-                                                    reap_failed_windows_spawn(
-                                                        inner,
-                                                        &grant_id,
-                                                        fallback_child,
-                                                        job,
-                                                        reservation,
-                                                    )
-                                                    .await;
-                                                    return Err(fb_err);
-                                                }
-                                            }
-                                        }
-                                        Err(e) => {
-                                            drop(job);
-                                            let _ = reservation.into_terminating();
-                                            return Err(format!(
-                                                "failed to spawn upstream process (ToolHelpFallback): {e}"
-                                            ));
-                                        }
-                                    }
+                                    need_fallback = true;
                                 }
                                 Err((_, bw_msg)) => {
                                     reap_failed_windows_spawn(
@@ -2849,37 +2818,7 @@ impl StdioSession {
                                 }
                             },
                             Err(e) if e.raw_os_error() == Some(access_denied) => {
-                                match build_cmd(0).spawn() {
-                                    Ok(fallback_child) => {
-                                        match WindowsJobObject::create_toolhelp_fallback(
-                                            &fallback_child,
-                                        ) {
-                                            Ok(fallback_job) => {
-                                                drop(job);
-                                                job = fallback_job;
-                                                child = fallback_child;
-                                            }
-                                            Err(fb_err) => {
-                                                reap_failed_windows_spawn(
-                                                    inner,
-                                                    &grant_id,
-                                                    fallback_child,
-                                                    job,
-                                                    reservation,
-                                                )
-                                                .await;
-                                                return Err(fb_err);
-                                            }
-                                        }
-                                    }
-                                    Err(fb_spawn_err) => {
-                                        drop(job);
-                                        let _ = reservation.into_terminating();
-                                        return Err(format!(
-                                            "failed to spawn upstream process (ToolHelpFallback): {fb_spawn_err}"
-                                        ));
-                                    }
-                                }
+                                need_fallback = true;
                             }
                             Err(e) => {
                                 drop(job);
@@ -2887,6 +2826,39 @@ impl StdioSession {
                                 return Err(format!(
                                     "failed to spawn upstream process with breakaway: {e}"
                                 ));
+                            }
+                        }
+                        if need_fallback {
+                            match build_cmd(0).spawn() {
+                                Ok(fallback_child) => {
+                                    match WindowsJobObject::create_toolhelp_fallback(
+                                        &fallback_child,
+                                    ) {
+                                        Ok(fallback_job) => {
+                                            drop(job);
+                                            job = fallback_job;
+                                            child = fallback_child;
+                                        }
+                                        Err(fb_err) => {
+                                            reap_failed_windows_spawn(
+                                                inner,
+                                                &grant_id,
+                                                fallback_child,
+                                                job,
+                                                reservation,
+                                            )
+                                            .await;
+                                            return Err(fb_err);
+                                        }
+                                    }
+                                }
+                                Err(e) => {
+                                    drop(job);
+                                    let _ = reservation.into_terminating();
+                                    return Err(format!(
+                                        "failed to spawn upstream process (ToolHelpFallback): {e}"
+                                    ));
+                                }
                             }
                         }
                     } else {
