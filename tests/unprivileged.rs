@@ -304,7 +304,12 @@ for raw in sys.stdin:
         sys.stdout.flush()
     elif method == "tools/call":
         if os.name == "nt":
-            info = {"user": os.environ.get("USERNAME", "")}
+            import ctypes
+            buf = ctypes.create_unicode_buffer(257)
+            size = ctypes.c_uint32(len(buf))
+            if not ctypes.windll.advapi32.GetUserNameW(buf, ctypes.byref(size)):
+                raise ctypes.WinError()
+            info = {"user": buf.value}
         else:
             info = {"uid": os.getuid(), "euid": os.geteuid(), "gid": os.getgid()}
         resp = {"jsonrpc": "2.0", "id": req_id, "result": {

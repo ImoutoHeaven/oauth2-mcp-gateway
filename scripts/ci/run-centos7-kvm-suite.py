@@ -501,6 +501,7 @@ def run_suite():
 
                 test_cmd = (
                     f"cd {ws_q} && "
+                    f"umask 077 && "
                     f"GATEWAY_TEST_WORKSPACE={ws_q} "
                     f"SSL_CERT_FILE=/etc/pki/tls/certs/ca-bundle.crt "
                     f"python3 scripts/ci/run-tests.py "
