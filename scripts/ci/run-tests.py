@@ -17,6 +17,7 @@ import sys
 import time
 
 LOG_NAME = "ci-test.log"
+DEFAULT_EXCLUDED_TESTS = ["unprivileged"]
 
 
 def say(line, handle):
@@ -25,38 +26,64 @@ def say(line, handle):
     handle.flush()
 
 
-def test_executables(handle):
-    command = ["cargo", "test", "--locked", "--no-run", "--message-format=json"]
+def artifact_executables(lines):
+    """Return {executable_path: target_kind_list} from Cargo JSONL compiler-artifact lines."""
+    executables = {}
+    complete = False
+    for line in lines:
+        try:
+            message = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if message.get("reason") == "build-finished":
+            complete = bool(message.get("success"))
+        if (
+            message.get("reason") == "compiler-artifact"
+            and (message.get("profile") or {}).get("test") is True
+            and message.get("executable")
+        ):
+            executables[message["executable"]] = (message.get("target") or {}).get("kind") or []
+    if not complete:
+        raise SystemExit("FAIL: missing successful Cargo build-finished message")
+    if not executables:
+        raise SystemExit("FAIL: cargo reported no profile.test executables")
+    return executables
+
+
+def find_test_executable(jsonl_path, stem):
+    """Return the single test executable matching `stem` from a Cargo JSONL log."""
+    with open(jsonl_path, encoding="utf-8") as manifest:
+        every = artifact_executables(manifest)
+    matches = [path for path in every if stem_of(path).partition("-")[0] == stem]
+    if len(matches) != 1:
+        raise SystemExit(
+            f"FAIL: expected exactly 1 test executable for stem {stem!r} in {jsonl_path}, "
+            f"found {len(matches)}: {matches}"
+        )
+    return matches[0]
+
+
+def test_executables(handle, features=None, target=None, save_artifacts=None):
+    command = ["cargo", "test", "--locked", "--no-run", "--message-format=json-render-diagnostics"]
+    if features:
+        command += ["--features", features]
+    if target:
+        command += ["--target", target]
     say(f"$ {' '.join(command)}", handle)
     build = subprocess.run(
         command,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
-        text=True,
-        errors="replace",
     )
     if build.stderr:
-        say(build.stderr.rstrip("\n"), handle)
+        say(build.stderr.decode("utf-8", errors="replace").rstrip("\n"), handle)
     if build.returncode != 0:
         say("FAIL: the test suite did not compile", handle)
         sys.exit(1)
-    executables = []
-    for line in build.stdout.splitlines():
-        try:
-            message = json.loads(line)
-        except json.JSONDecodeError:
-            continue
-        if (
-            message.get("reason") == "compiler-artifact"
-            and (message.get("profile") or {}).get("test") is True
-            and message.get("executable")
-            and message["executable"] not in executables
-        ):
-            executables.append(message["executable"])
-    if not executables:
-        say("FAIL: cargo reported no profile.test executables", handle)
-        sys.exit(1)
-    return executables
+    if save_artifacts:
+        with open(save_artifacts, "wb") as artifact_file:
+            artifact_file.write(build.stdout)
+    return artifact_executables(build.stdout.decode("utf-8", errors="replace").splitlines())
 
 
 def kill_process_tree(process):
@@ -127,7 +154,36 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--timeout", type=float, default=600, help="seconds allowed per target")
     parser.add_argument("--only", action="append", default=[], help="run only matching name stems")
+    parser.add_argument(
+        "--exclude-test",
+        action="append",
+        default=None,
+        help="exclude test binary stems (default: unprivileged)",
+    )
     parser.add_argument("--env", action="append", default=[], help="KEY=VALUE override per target")
+    parser.add_argument("--features", help="Cargo features for cargo test --no-run")
+    parser.add_argument("--target", help="Cargo target triple for cargo test --no-run")
+    parser.add_argument(
+        "--save-artifacts",
+        metavar="PATH",
+        help="save Cargo's raw JSONL stdout from cargo test --no-run",
+    )
+    parser.add_argument(
+        "--prebuilt",
+        metavar="CARGO_JSONL",
+        help="run prebuilt Rust test executables from an existing cargo test --no-run JSON log",
+    )
+    parser.add_argument(
+        "--find-test",
+        metavar="STEM",
+        help="with --prebuilt, print the single matching test executable and exit",
+    )
+    parser.add_argument(
+        "--note",
+        action="append",
+        default=[],
+        help="a line the log carries for what this platform does not run",
+    )
     parser.add_argument(
         "--log-dir",
         default=os.environ.get("CI_LOG_DIR", "."),
@@ -143,6 +199,29 @@ def main():
     options = parser.parse_args(argv)
     test_args = [*options.tests, *extra_args]
 
+    if options.find_test:
+        if not options.prebuilt:
+            parser.error("--find-test requires --prebuilt")
+        if (
+            options.features
+            or options.target
+            or test_args
+            or options.only
+            or options.save_artifacts
+        ):
+            parser.error("--find-test only accepts --prebuilt")
+        print(find_test_executable(options.prebuilt, options.find_test))
+        return
+
+    if options.save_artifacts and options.prebuilt:
+        parser.error("--save-artifacts cannot be used with --prebuilt")
+
+    excluded = (
+        list(DEFAULT_EXCLUDED_TESTS)
+        if options.exclude_test is None
+        else options.exclude_test
+    )
+
     for item in options.env:
         if "=" not in item:
             parser.error(f"--env expects KEY=VALUE, got {item!r}")
@@ -153,20 +232,47 @@ def main():
 
     with open(main_log, "a", errors="replace") as handle:
         say(f"=== run-tests.py: {sys.platform} {' '.join(sys.argv[1:])}", handle)
-        every = test_executables(handle)
+        for note in options.note:
+            say(f"not run here: {note}", handle)
+
+        if options.prebuilt:
+            if options.features or options.target or test_args or options.only:
+                parser.error("--prebuilt takes an unfiltered test build and runs the full suite")
+            with open(options.prebuilt, encoding="utf-8") as manifest:
+                every = artifact_executables(manifest)
+        else:
+            every = test_executables(
+                handle,
+                features=options.features,
+                target=options.target,
+                save_artifacts=options.save_artifacts,
+            )
+
+        def is_excluded(path):
+            stem = stem_of(path).partition("-")[0]
+            return any(stem == ex for ex in excluded)
+
         chosen = [
             path
             for path in every
-            if not options.only or any(stem_of(path).startswith(stem) for stem in options.only)
+            if (
+                not options.only
+                and not is_excluded(path)
+            )
+            or (
+                options.only
+                and any(stem_of(path).startswith(stem) for stem in options.only)
+            )
         ]
-        run_doctests = not options.only or any(
-            "doctest".startswith(stem) for stem in options.only
+        run_doctests = (not options.prebuilt) and (
+            not options.only or any("doctest".startswith(stem) for stem in options.only)
         )
         if options.only and not chosen and not run_doctests:
             say(f"FAIL: no test target matched {', '.join(options.only)}", handle)
             sys.exit(1)
 
         log_paths = []
+        passed_kinds = set()
         failures = []
 
         for path in chosen:
@@ -177,11 +283,20 @@ def main():
                 failures.append(f"{os.path.basename(path)} timed out after {options.timeout}s")
             elif status != 0:
                 failures.append(f"{os.path.basename(path)} exit {status}")
+            else:
+                with open(log_path, errors="replace") as log:
+                    for line in log:
+                        if re.match(r"^test result: ok\. [1-9][0-9]* passed;", line):
+                            passed_kinds.update(every[path])
 
         if run_doctests:
             doc_log = os.path.join(options.log_dir, "ci-doctest.log")
             log_paths.append(doc_log)
             doc_cmd = ["cargo", "test", "--locked", "--doc"]
+            if options.features:
+                doc_cmd += ["--features", options.features]
+            if options.target:
+                doc_cmd += ["--target", options.target]
             if test_args:
                 doc_cmd += ["--", *test_args]
             status = run_target(doc_cmd, options.timeout, env, doc_log, handle)
@@ -189,6 +304,11 @@ def main():
                 failures.append(f"doctests timed out after {options.timeout}s")
             elif status != 0:
                 failures.append(f"doctests exit {status}")
+
+        if options.prebuilt and not {"lib", "test"} <= passed_kinds and not {"bin", "test"} <= passed_kinds:
+            failures.append(
+                "prebuilt suite must pass nonzero unit (lib/bin) and integration (test) tests"
+            )
 
         ignored = collect_ignored(log_paths)
         say(f"ignored tests on {sys.platform}: {len(ignored)}", handle)

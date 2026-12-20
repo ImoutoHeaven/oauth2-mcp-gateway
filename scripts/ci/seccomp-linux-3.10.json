@@ -1,0 +1,41 @@
+{
+  "defaultAction": "SCMP_ACT_ALLOW",
+  "architectures": [
+    "SCMP_ARCH_X86_64",
+    "SCMP_ARCH_AARCH64"
+  ],
+  "syscalls": [
+    {
+      "names": [
+        "pidfd_open",
+        "pidfd_send_signal",
+        "renameat2",
+        "openat2",
+        "close_range",
+        "clone3",
+        "faccessat2",
+        "memfd_create",
+        "io_uring_setup",
+        "io_uring_enter",
+        "io_uring_register",
+        "copy_file_range"
+      ],
+      "action": "SCMP_ACT_ERRNO",
+      "errnoRet": 38
+    },
+    {
+      "names": [
+        "ioctl"
+      ],
+      "action": "SCMP_ACT_ERRNO",
+      "errnoRet": 25,
+      "args": [
+        {
+          "index": 1,
+          "value": 21569,
+          "op": "SCMP_CMP_EQ"
+        }
+      ]
+    }
+  ]
+}

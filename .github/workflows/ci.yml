@@ -51,13 +51,45 @@ jobs:
           rustup target add x86_64-apple-darwin
           cargo check --locked --all-targets --target x86_64-apple-darwin
 
+      - name: build binary (unix)
+        if: runner.os != 'Windows'
+        run: cargo build --locked --bin oauth2-mcp-gateway
+
+      - name: build binary (windows)
+        if: runner.os == 'Windows'
+        run: cargo build --locked --bin oauth2-mcp-gateway
+
       - name: test (unix)
         if: runner.os != 'Windows'
-        run: python3 scripts/ci/run-tests.py --timeout 600
+        run: python3 scripts/ci/run-tests.py --timeout 600 --save-artifacts ci-artifacts.json
+
+      - name: unprivileged contract (unix)
+        if: runner.os != 'Windows'
+        run: |
+          test_bin="$(python3 scripts/ci/run-tests.py --prebuilt ci-artifacts.json --find-test unprivileged)"
+          bash scripts/ci/run-unix-unprivileged.sh \
+            --bin target/debug/oauth2-mcp-gateway \
+            --test-bin "$test_bin" \
+            --env-prefix GATEWAY \
+            --min-passed 3 \
+            --log ci-unprivileged.log
 
       - name: test (windows)
         if: runner.os == 'Windows'
-        run: python scripts/ci/run-tests.py --timeout 600
+        run: python scripts/ci/run-tests.py --timeout 600 --save-artifacts ci-artifacts.json
+
+      - name: unprivileged contract (windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $testBin = (python scripts/ci/run-tests.py --prebuilt ci-artifacts.json --find-test unprivileged)
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          ./scripts/ci/run-windows-unprivileged.ps1 `
+            -Bin target\debug\oauth2-mcp-gateway.exe `
+            -TestBin $testBin `
+            -EnvPrefix GATEWAY `
+            -MinPassed 3 `
+            -Log ci-unprivileged.log
 
       - name: test log
         if: failure()
@@ -90,8 +122,9 @@ jobs:
             -e CARGO_TERM_COLOR=always \
             -e CARGO_TARGET_DIR=/tmp/oauth2-mcp-gateway-target \
             rust:1.92.0-alpine3.23 sh -ec '
-              apk add --no-cache build-base python3 ca-certificates
-              cargo test --locked --no-run
+              apk add --no-cache bash build-base python3 ca-certificates su-exec
+              cargo build --locked --bin oauth2-mcp-gateway
+              cargo test --locked --no-run --message-format=json-render-diagnostics > /tmp/ci-artifacts.json
               # Drop root before running tests so Unix 0600 and 0700 permission checks hold on musl.
               log_dir=$(mktemp -d /tmp/oauth2-mcp-gateway-logs.XXXXXX)
               cargo_home_nobody="$log_dir/cargo-home"
@@ -102,15 +135,23 @@ jobs:
               chown -R nobody "$log_dir" "$CARGO_TARGET_DIR"
               chmod -R o+rX /workspace /usr/local/rustup /usr/local/cargo
               status=0
-              su -s /bin/sh nobody -c "
-                export PATH=/usr/local/cargo/bin:\$PATH
-                export RUSTUP_HOME=/usr/local/rustup
-                export CARGO_HOME=$cargo_home_nobody
-                export CARGO_TARGET_DIR=/tmp/oauth2-mcp-gateway-target
-                export CI_LOG_DIR=$log_dir
-                export HOME=$log_dir
-                python3 scripts/ci/run-tests.py --timeout 600
-              " || status=$?
+              su-exec nobody env \
+                PATH="/usr/local/cargo/bin:$PATH" \
+                RUSTUP_HOME=/usr/local/rustup \
+                CARGO_HOME="$cargo_home_nobody" \
+                CARGO_TARGET_DIR=/tmp/oauth2-mcp-gateway-target \
+                CI_LOG_DIR="$log_dir" \
+                HOME="$log_dir" \
+                python3 scripts/ci/run-tests.py --prebuilt /tmp/ci-artifacts.json --timeout 600 || status=$?
+              if [ "$status" -eq 0 ]; then
+                test_bin="$(python3 scripts/ci/run-tests.py --prebuilt /tmp/ci-artifacts.json --find-test unprivileged)"
+                bash scripts/ci/run-unix-unprivileged.sh \
+                  --bin "$CARGO_TARGET_DIR/debug/oauth2-mcp-gateway" \
+                  --test-bin "$test_bin" \
+                  --env-prefix GATEWAY \
+                  --min-passed 3 \
+                  --log "$log_dir/ci-unprivileged.log" || status=$?
+              fi
               cp -f "$log_dir"/ci-*.log /workspace/ 2>/dev/null || true
               exit "$status"
             '
@@ -142,7 +183,7 @@ jobs:
           mem: 6144
           cpu: 4
           prepare: |
-            pkg install -y rust python3 ca_root_nss
+            pkg install -y bash rust python3 ca_root_nss
           run: |
             set -eu
             run_script=$(mktemp ./ci-freebsd-run.XXXXXX)
@@ -153,7 +194,15 @@ jobs:
             export CARGO_BUILD_JOBS=2
             freebsd-version
             rustc --version
-            python3 scripts/ci/run-tests.py --timeout 600
+            cargo build --locked --bin oauth2-mcp-gateway
+            python3 scripts/ci/run-tests.py --timeout 600 --save-artifacts ci-artifacts.json
+            test_bin="$(python3 scripts/ci/run-tests.py --prebuilt ci-artifacts.json --find-test unprivileged)"
+            bash scripts/ci/run-unix-unprivileged.sh \
+              --bin "$CARGO_TARGET_DIR/debug/oauth2-mcp-gateway" \
+              --test-bin "$test_bin" \
+              --env-prefix GATEWAY \
+              --min-passed 3 \
+              --log ci-unprivileged.log
             FREEBSD
             # Record the guest exit code in a synced file before enforcing failure on the host.
             if sh "$run_script" > ci-freebsd.log 2>&1; then
@@ -279,3 +328,287 @@ jobs:
           disable-linux-hw-accel: false
           disable-animations: false
           script: bash scripts/ci/android-runtime.sh "$RUNNER_TEMP/gateway-android-tests"
+
+  legacy-linux:
+    name: test (legacy-linux-centos7-kvm)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-unknown-linux-musl
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: install musl-tools
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends musl-tools
+
+      - name: build legacy-linux musl binary and tests
+        run: |
+          set -euo pipefail
+          cargo build --locked --target x86_64-unknown-linux-musl --bin oauth2-mcp-gateway
+          cargo test --locked --no-run --target x86_64-unknown-linux-musl --message-format=json-render-diagnostics > ci-legacy-linux-artifacts.json
+
+      - name: run host CI unit tests
+        run: python3 scripts/ci/test-tier3-ci.py
+
+      - name: run targeted tests and smoke under seccomp-linux-3.10
+        run: |
+          set -euo pipefail
+          version="$(sed -n 's/^version = "\([^"]*\)"/\1/p' Cargo.toml | head -n 1)"
+          docker run --rm --init \
+            --security-opt seccomp="$GITHUB_WORKSPACE/scripts/ci/seccomp-linux-3.10.json" \
+            -v "$GITHUB_WORKSPACE:$GITHUB_WORKSPACE" -w "$GITHUB_WORKSPACE" \
+            -e GATEWAY_SMOKE_VERSION="$version" \
+            alpine:3.23 sh -ec '
+              apk add --no-cache bash python3 su-exec ca-certificates
+              python3 - <<'\''PY'\''
+          import re
+          import runpy
+          import subprocess
+          import sys
+
+          artifact_executables = runpy.run_path("scripts/ci/run-tests.py")["artifact_executables"]
+          with open("ci-legacy-linux-artifacts.json", encoding="utf-8") as fh:
+              found = artifact_executables(fh)
+          libs = [exe for exe, kind in found.items() if "lib" in kind]
+          if len(libs) != 1:
+              raise SystemExit(f"expected one lib test executable, got {libs}")
+          cmd = [libs[0], "store::"]
+          proc = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, universal_newlines=True)
+          sys.stdout.write(proc.stdout)
+          if proc.returncode != 0:
+              raise SystemExit(proc.returncode)
+          match = re.search(r"test result: ok\. (\d+) passed;", proc.stdout)
+          if not match or int(match.group(1)) <= 0:
+              raise SystemExit("expected > 0 passed store tests under seccomp-linux-3.10")
+          PY
+              adduser -D smoke
+              install -o smoke -g smoke -m 0755 target/x86_64-unknown-linux-musl/debug/oauth2-mcp-gateway /home/smoke/oauth2-mcp-gateway
+              cd /home/smoke
+              su-exec smoke ./oauth2-mcp-gateway --version | grep -Fq "$GATEWAY_SMOKE_VERSION"
+              printf "smoke-password\n" | su-exec smoke ./oauth2-mcp-gateway hash-password | grep -q "^pbkdf2-sha256\$"
+            '
+
+      - name: install QEMU and enable KVM
+        run: |
+          set -euo pipefail
+          sudo apt-get update && sudo apt-get install -y --no-install-recommends qemu-system-x86 qemu-utils cloud-image-utils
+          test -c /dev/kvm
+          sudo chmod 666 /dev/kvm
+          test -r /dev/kvm && test -w /dev/kvm
+
+      - name: cache CentOS 7.9 CI image
+        id: centos7-cache
+        uses: actions/cache@v4
+        with:
+          path: .centos7-kvm/centos7-ci.qcow2
+          key: centos7-kvm-v1-8540fcfb73b4
+
+      - name: provision CentOS 7.9 CI image
+        if: steps.centos7-cache.outputs.cache-hit != 'true'
+        run: python3 scripts/ci/run-centos7-kvm-suite.py --provision
+
+      - name: run full legacy-linux suite and smoke on CentOS 7.9
+        run: python3 scripts/ci/run-centos7-kvm-suite.py
+
+      - name: test log
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: test-log-legacy-linux-centos7-kvm
+          path: |
+            ci-centos7-logs/**
+            ci-test.log
+            ci-*.log
+          if-no-files-found: ignore
+
+  legacy-windows:
+    name: test (legacy-windows)
+    runs-on: windows-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: download and verify YY-Thunks v1.2.3
+        shell: pwsh
+        run: |
+          $zip = "$env:RUNNER_TEMP\YY-Thunks-Objs.zip"
+          $dest = "$env:RUNNER_TEMP\yy-thunks"
+          Invoke-WebRequest -Uri "https://github.com/Chuyu-Team/YY-Thunks/releases/download/v1.2.3/YY-Thunks-Objs.zip" -OutFile $zip
+          $hash = (Get-FileHash -Path $zip -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ($hash -ne "4dc68ec8784e0afed7284e4393aec672873608161c3a5ae52faf618875d95b81") {
+            throw "YY-Thunks SHA-256 mismatch: $hash"
+          }
+          Expand-Archive -Path $zip -DestinationPath $dest -Force
+          $obj = Join-Path $dest "objs\x64\YY_Thunks_for_Win7.obj"
+          $cfg = Join-Path $dest "Config\x64\6.1.7600.txt"
+          if (-not (Test-Path $obj)) { throw "missing $obj" }
+          if (-not (Test-Path $cfg)) { throw "missing $cfg" }
+          Add-Content -Path $env:GITHUB_ENV -Value "YY_THUNKS_OBJ_PATH=$obj"
+          Add-Content -Path $env:GITHUB_ENV -Value "YY_THUNKS_WIN7_CFG=$cfg"
+
+      - name: cargo clippy -D warnings (legacy-windows)
+        run: cargo clippy --locked --all-targets --features legacy-windows -- -D warnings
+
+      - name: build release and verify Win7 IAT
+        shell: pwsh
+        run: |
+          $env:GATEWAY_YY_THUNKS_OBJ = $env:YY_THUNKS_OBJ_PATH
+          cargo build --release --locked --features legacy-windows
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python scripts/ci/check-win7-imports.py target/release/oauth2-mcp-gateway.exe "$env:YY_THUNKS_WIN7_CFG"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: build prebuilt legacy-windows test suite and verify all IATs
+        shell: pwsh
+        run: |
+          $env:GATEWAY_YY_THUNKS_OBJ = $env:YY_THUNKS_OBJ_PATH
+          cargo build --locked --features legacy-windows
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python scripts/ci/check-win7-imports.py target/debug/oauth2-mcp-gateway.exe "$env:YY_THUNKS_WIN7_CFG"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo test --locked --no-run --features legacy-windows --message-format=json-render-diagnostics > ci-legacy-windows-artifacts.json
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          @'
+          import json
+          import os
+          from pathlib import Path
+          import runpy
+          import shutil
+          import subprocess
+          import sys
+
+          ws = Path(os.environ["GITHUB_WORKSPACE"]).resolve()
+          cfg = os.environ["YY_THUNKS_WIN7_CFG"]
+          out = ws / "win7-suite"
+          if out.exists():
+              shutil.rmtree(out)
+
+          def copy_rel(src):
+              rel = src.resolve().relative_to(ws)
+              dst = out / rel
+              dst.parent.mkdir(parents=True, exist_ok=True)
+              shutil.copy2(src, dst)
+              return rel.as_posix()
+
+          artifact_executables = runpy.run_path(str(ws / "scripts/ci/run-tests.py"))["artifact_executables"]
+          with open(ws / "ci-legacy-windows-artifacts.json", encoding="utf-8") as fh:
+              found = artifact_executables(fh)
+          executables = []
+          for exe, kind in found.items():
+              chk = subprocess.run([sys.executable, str(ws / "scripts/ci/check-win7-imports.py"), exe, cfg])
+              if chk.returncode != 0:
+                  raise SystemExit(f"IAT check failed for {exe}")
+              executables.append({"rel_path": copy_rel(Path(exe)), "kind": kind})
+
+          copy_rel(ws / "target/release/oauth2-mcp-gateway.exe")
+          copy_rel(ws / "target/debug/oauth2-mcp-gateway.exe")
+          for extra in ("scripts/ci/run-tests.py", "scripts/ci/run-windows-unprivileged.ps1"):
+              copy_rel(ws / extra)
+          for extra_dir in ("examples", "tests/fixtures"):
+              src_dir = ws / extra_dir
+              if src_dir.is_dir():
+                  for p in src_dir.rglob("*"):
+                      if p.is_file():
+                          copy_rel(p)
+
+          manifest = {"workspace": os.environ["GITHUB_WORKSPACE"], "executables": executables}
+          (out / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
+          '@ | python -
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: upload legacy-windows test suite
+        uses: actions/upload-artifact@v4
+        with:
+          name: oauth2-mcp-gateway-legacy-windows-suite
+          path: win7-suite
+          retention-days: 1
+          if-no-files-found: error
+
+      - name: test (legacy-windows, fork PR fallback)
+        if: github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository
+        shell: pwsh
+        run: |
+          python scripts/ci/run-tests.py --prebuilt ci-legacy-windows-artifacts.json --timeout 600
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $testBin = (python scripts/ci/run-tests.py --prebuilt ci-legacy-windows-artifacts.json --find-test unprivileged)
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          ./scripts/ci/run-windows-unprivileged.ps1 `
+            -Bin target\release\oauth2-mcp-gateway.exe `
+            -TestBin $testBin `
+            -EnvPrefix GATEWAY `
+            -MinPassed 3 `
+            -Log ci-unprivileged.log
+
+      - name: test log (fork PR fallback)
+        if: failure() && github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository
+        uses: actions/upload-artifact@v4
+        with:
+          name: test-log-legacy-windows
+          path: |
+            ci-test.log
+            ci-*.log
+          if-no-files-found: ignore
+
+  legacy-windows-win7:
+    name: test (win7-sp1-kvm)
+    needs: legacy-windows
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-24.04
+    timeout-minutes: 55
+    permissions:
+      contents: read
+      id-token: write
+    env:
+      HF_OIDC_RESOURCE: buckets/CacEyel/win7-ci-qcow2
+      WIN7_IMAGE_SHA256: cf9106cbb6411cdfae2494c166a897a3a616e134bcb99e9643c1e56f4220b920
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: oauth2-mcp-gateway-legacy-windows-suite
+          path: win7-suite
+
+      - name: install QEMU, sshpass, and hf CLI
+        run: |
+          set -euo pipefail
+          sudo apt-get update && sudo apt-get install -y --no-install-recommends qemu-system-x86 qemu-utils sshpass
+          sudo chmod 666 /dev/kvm
+          python3 -m venv "$RUNNER_TEMP/hf-venv"
+          "$RUNNER_TEMP/hf-venv/bin/pip" install --no-cache-dir "huggingface-hub==2.8.0"
+          echo "$RUNNER_TEMP/hf-venv/bin" >> "$GITHUB_PATH"
+
+      - name: pull and verify Win7 SP1 CI image
+        run: |
+          set -euo pipefail
+          hf buckets cp "hf://${HF_OIDC_RESOURCE}/win7-sp1-ci.qcow2" ./win7-sp1-ci.qcow2
+          echo "${WIN7_IMAGE_SHA256}  win7-sp1-ci.qcow2" | sha256sum --check
+
+      - name: run full legacy-windows suite and smoke on Win7 SP1
+        run: python3 scripts/ci/run-win7-kvm-suite.py
+
+      - name: test log
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: test-log-win7-sp1-kvm
+          path: |
+            ci-test.log
+            ci-*.log
+          if-no-files-found: ignore
