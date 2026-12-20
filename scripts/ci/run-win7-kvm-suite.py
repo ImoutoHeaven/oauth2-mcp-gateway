@@ -199,6 +199,15 @@ function Write-LogLine([string]$line) {{
     [System.IO.File]::AppendAllText($progressLog, $text, $utf8NoBom)
 }}
 
+if (Test-Path -LiteralPath {_ps_quote(py_win)}) {{
+    $pyOut = @(& {_ps_quote(py_win)} -c "import sys; print(sys.version)" 2>&1)
+    $pyRc = $LASTEXITCODE
+    $global:LASTEXITCODE = 0
+    Write-LogLine ("py38 probe exit=" + $pyRc + " out=" + ($pyOut -join ' | '))
+}} else {{
+    Write-LogLine ("py38 probe missing: " + {_ps_quote(py_win)})
+}}
+
 function Invoke-WithTimeout([string]$cmdArgs, [int]$timeoutSec) {{
     $psi = New-Object System.Diagnostics.ProcessStartInfo
     $psi.FileName = 'cmd.exe'

@@ -1913,7 +1913,7 @@ async fn server_routing_order_healthz_unauth_mcp_404_and_shutdown() {
     let hash = PasswordVerifier::from_plaintext_with_iterations("secret123", 10_000)
         .unwrap()
         .encode();
-    let py = python_executable();
+    let py = serde_json::to_string(python_executable()).unwrap();
     let cfg_json = format!(
         r#"{{
           "listen": "127.0.0.1:0",
@@ -1922,7 +1922,7 @@ async fn server_routing_order_healthz_unauth_mcp_404_and_shutdown() {
           "oauth": {{ "owner_password_hash": "{hash}" }},
           "upstream": {{
             "transport": "stdio",
-            "command": "{py}",
+            "command": {py},
             "args": ["-c", "import sys; sys.exit(0)"]
           }}
         }}"#
@@ -2738,7 +2738,7 @@ async fn server_origin_validation_blocks_cross_site_requests() {
     let hash = PasswordVerifier::from_plaintext_with_iterations("secret123", 10_000)
         .unwrap()
         .encode();
-    let py = python_executable();
+    let py = serde_json::to_string(python_executable()).unwrap();
     let cfg_json = format!(
         r#"{{
           "listen": "127.0.0.1:0",
@@ -2747,7 +2747,7 @@ async fn server_origin_validation_blocks_cross_site_requests() {
           "oauth": {{ "owner_password_hash": "{hash}" }},
           "upstream": {{
             "transport": "stdio",
-            "command": "{py}",
+            "command": {py},
             "args": ["-c", "import sys; sys.exit(0)"]
           }}
         }}"#
