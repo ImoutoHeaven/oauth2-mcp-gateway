@@ -304,12 +304,17 @@ for raw in sys.stdin:
         sys.stdout.flush()
     elif method == "tools/call":
         if os.name == "nt":
-            import ctypes
-            buf = ctypes.create_unicode_buffer(257)
-            size = ctypes.c_uint32(len(buf))
-            if not ctypes.windll.advapi32.GetUserNameW(buf, ctypes.byref(size)):
-                raise ctypes.WinError()
-            info = {"user": buf.value}
+            import subprocess
+            try:
+                whoami = os.path.join(
+                    os.environ.get("SystemRoot", r"C:\Windows"),
+                    "System32",
+                    "whoami.exe",
+                )
+                out = subprocess.check_output([whoami], stderr=subprocess.STDOUT)
+                info = {"user": out.decode("utf-8", "replace").strip().split("\\")[-1]}
+            except Exception as exc:
+                info = {"user": "", "error": repr(exc)}
         else:
             info = {"uid": os.getuid(), "euid": os.geteuid(), "gid": os.getgid()}
         resp = {"jsonrpc": "2.0", "id": req_id, "result": {

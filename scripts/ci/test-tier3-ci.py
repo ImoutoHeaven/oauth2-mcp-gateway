@@ -136,6 +136,20 @@ class Tier3GatewayTests(unittest.TestCase):
         self.assertIn("oauth2-mcp-gateway-ci-win7", script)
         self.assertIn("GATEWAY_TEST_PYTHON", script)
         self.assertIn("GATEWAY_TEST_WORKSPACE", script)
+        self.assertIn("^PASS: unprivileged Windows contract tests passed", script)
+        self.assertIn(r"^test result: FAILED\.", script)
+        self.assertIn(r"^test result: ok\. ([1-9][0-9]*) passed; 0 failed; 0 ignored;", script)
+        self.assertIn("$unprivPassedCount -ge 3", script)
+        self.assertIn("foreach ($line in $runnerLines)", script)
+
+    def test_windows_unprivileged_ps1_avoids_throw_finally_false_green(self):
+        ps1 = (CI / "run-windows-unprivileged.ps1").read_text(encoding="utf-8")
+        self.assertIn("$exitCode = 0", ps1)
+        self.assertIn("} catch {", ps1)
+        self.assertIn("$exitCode = 1", ps1)
+        self.assertIn("^test result: FAILED\\.", ps1)
+        self.assertIn("exit $exitCode", ps1)
+        self.assertIn("exit 0", ps1)
 
     def test_unix_unprivileged_script_syntax(self):
         res = subprocess.run(["bash", "-n", str(CI / "run-unix-unprivileged.sh")], text=True, capture_output=True)

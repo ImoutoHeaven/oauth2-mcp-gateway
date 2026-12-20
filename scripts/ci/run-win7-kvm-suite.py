@@ -276,13 +276,20 @@ try {{
         }}
         Write-LogLine ('exit ' + $rc + ' (' + $stem + ')')
         $passedMatch = $false
+        $sawFailed = $false
         foreach ($line in $content) {{
-            if ($line -cmatch '^test result: ok\\. [1-9][0-9]* passed;') {{
+            if ($line -cmatch '^test result: FAILED\\.') {{
+                $sawFailed = $true
+            }}
+            if ($line -cmatch '^test result: ok\\. [1-9][0-9]* passed; 0 failed;') {{
                 $passedMatch = $true
-                break
             }}
         }}
-        if ($passedMatch) {{
+        if ($sawFailed) {{
+            Write-LogLine ('FAIL: test binary reported FAILED (' + $stem + ')')
+            $failed = 1
+        }}
+        if ($passedMatch -and (-not $sawFailed) -and ($rc -eq 0)) {{
             if ($item.HasUnit) {{ $unitOk = $true }}
             if ($item.HasTest) {{ $testOk = $true }}
         }}
@@ -301,25 +308,47 @@ try {{
         $failed = 1
     }}
 
+    $unprivRunnerLog = $logsDir + '\\ci-unpriv-runner.log'
     Write-LogLine ('$ powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts\\ci\\run-windows-unprivileged.ps1 -Bin {bin_rel} -TestBin ' + $unprivExe + ' -EnvPrefix {ENV_PREFIX} -MinPassed {UNPRIV_MIN_PASSED} -Log ' + $unprivLog)
-    $unprivCmdArgs = '/d /s /c "powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts\\ci\\run-windows-unprivileged.ps1 -Bin {bin_rel} -TestBin "' + $unprivExe + '" -EnvPrefix {ENV_PREFIX} -MinPassed {UNPRIV_MIN_PASSED} -Log "' + $unprivLog + '" > "' + $logsDir + '\\ci-unpriv-runner.log" 2>&1"'
+    $unprivCmdArgs = '/d /s /c "powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts\\ci\\run-windows-unprivileged.ps1 -Bin {bin_rel} -TestBin "' + $unprivExe + '" -EnvPrefix {ENV_PREFIX} -MinPassed {UNPRIV_MIN_PASSED} -Log "' + $unprivLog + '" > "' + $unprivRunnerLog + '" 2>&1"'
     $unprivRc = Invoke-WithTimeout -cmdArgs $unprivCmdArgs -timeoutSec 360
     if ($unprivRc -eq 124) {{
         Write-LogLine 'TIMEOUT after 360s (win7-unprivileged)'
     }}
+    $unprivLines = @()
     if (Test-Path -LiteralPath $unprivLog) {{
-        foreach ($line in @(Get-Content -LiteralPath $unprivLog -ErrorAction SilentlyContinue)) {{
+        $unprivLines = @(Get-Content -LiteralPath $unprivLog -ErrorAction SilentlyContinue)
+        foreach ($line in $unprivLines) {{
             Write-LogLine $line
         }}
     }}
-    if ($unprivRc -ne 0) {{
-        $unprivRunnerLog = $logsDir + '\\ci-unpriv-runner.log'
-        if (Test-Path -LiteralPath $unprivRunnerLog) {{
-            foreach ($line in @(Get-Content -LiteralPath $unprivRunnerLog -ErrorAction SilentlyContinue)) {{
-                Write-LogLine $line
-            }}
+    $runnerLines = @()
+    if (Test-Path -LiteralPath $unprivRunnerLog) {{
+        $runnerLines = @(Get-Content -LiteralPath $unprivRunnerLog -ErrorAction SilentlyContinue)
+    }}
+    $runnerPassed = $false
+    foreach ($line in $runnerLines) {{
+        if ($line -cmatch '^PASS: unprivileged Windows contract tests passed') {{
+            $runnerPassed = $true
+            break
         }}
-        Write-LogLine ('FAIL: Win7 unprivileged contract failed (exit ' + $unprivRc + ')')
+    }}
+    $unprivPassedCount = -1
+    $unprivSawFailed = $false
+    foreach ($line in $unprivLines) {{
+        if ($line -cmatch '^test result: FAILED\\.') {{
+            $unprivSawFailed = $true
+        }}
+        if ($line -cmatch '^test result: ok\\. ([1-9][0-9]*) passed; 0 failed; 0 ignored;') {{
+            $unprivPassedCount = [int]$Matches[1]
+        }}
+    }}
+    $unprivOk = ($unprivRc -eq 0) -and $runnerPassed -and (-not $unprivSawFailed) -and ($unprivPassedCount -ge {UNPRIV_MIN_PASSED})
+    if (-not $unprivOk) {{
+        foreach ($line in $runnerLines) {{
+            Write-LogLine $line
+        }}
+        Write-LogLine ('FAIL: Win7 unprivileged contract failed (exit=' + $unprivRc + ' runnerPassed=' + $runnerPassed + ' sawFailed=' + $unprivSawFailed + ' passed=' + $unprivPassedCount + ')')
         $failed = 1
     }}
 }} catch {{

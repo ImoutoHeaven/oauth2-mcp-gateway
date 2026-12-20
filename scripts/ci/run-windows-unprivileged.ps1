@@ -119,6 +119,7 @@ function Stream-Output {
     }
 }
 
+$exitCode = 0
 $cleanupFailed = $false
 function Invoke-Cleanup([scriptblock]$operation) {
     try {
@@ -301,15 +302,24 @@ try {
 
     $allLines = @(Get-Content -LiteralPath $outLog -ErrorAction SilentlyContinue)
     $passedCount = -1
+    $sawFailed = $false
     foreach ($line in $allLines) {
+        if ($line -match '^test result: FAILED\.') {
+            $sawFailed = $true
+        }
         if ($line -match '^test result: ok\. ([0-9]+) passed; 0 failed; 0 ignored;') {
             $passedCount = [int]$Matches[1]
-            break
         }
+    }
+    if ($sawFailed) {
+        throw "FAIL: unprivileged Windows test output reported FAILED"
     }
     if ($passedCount -lt $MinPassed) {
         throw "FAIL: expected at least $MinPassed passed unprivileged tests, got $passedCount"
     }
+} catch {
+    Write-Output $_.Exception.Message
+    $exitCode = 1
 } finally {
     if ($taskCreated) {
         Invoke-Cleanup {
@@ -355,7 +365,12 @@ try {
     }
 }
 if ($cleanupFailed) {
-    throw "FAIL: unprivileged Windows cleanup failed for $userName"
+    Write-Output "FAIL: unprivileged Windows cleanup failed for $userName"
+    $exitCode = 1
+}
+if ($exitCode -ne 0) {
+    Write-Output "FAIL: unprivileged Windows contract failed (exit $exitCode)"
+    exit $exitCode
 }
 Write-Output "PASS: unprivileged Windows contract tests passed as $userName"
 exit 0
