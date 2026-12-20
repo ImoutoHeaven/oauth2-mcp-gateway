@@ -222,6 +222,64 @@ fn fast_owner_hash() -> String {
         .encode()
 }
 
+#[tokio::test]
+async fn aborting_gateway_releases_the_auth_check_listener() {
+    let main = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let check = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let main_addr = main.local_addr().unwrap();
+    let check_addr = check.local_addr().unwrap();
+    let tmp = TempDir::new().unwrap();
+    let config = json!({
+        "listen": main_addr.to_string(),
+        "public_url": PUBLIC_URL,
+        "state_path": "state/state.json",
+        "oauth": { "owner_password_hash": fast_owner_hash() },
+        "upstream": {
+            "transport": "http",
+            "url": "http://127.0.0.1:9090/mcp",
+            "bearer_tokens": ["test-upstream-token"],
+            "auth_context": {
+                "check_listen": check_addr.to_string(),
+                "check_token": "check-secret-token-0123456789",
+            }
+        }
+    });
+    let config = GatewayConfig::from_json_str(&config.to_string(), tmp.path()).unwrap();
+    let shutdown = tokio_util::sync::CancellationToken::new();
+    let gateway = tokio::spawn(oauth2_mcp_gateway::server::serve_with_listeners(
+        main,
+        Some(check),
+        Arc::new(config),
+        shutdown.clone(),
+    ));
+    let (status, _, _) = send_http(
+        &make_client(),
+        Method::GET,
+        &format!("http://{main_addr}/healthz"),
+        &[],
+        empty_body(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    gateway.abort();
+    assert!(gateway.await.unwrap_err().is_cancelled());
+    assert!(!shutdown.is_cancelled());
+
+    tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            match tokio::net::TcpListener::bind(check_addr).await {
+                Ok(_) => break,
+                Err(err) if err.kind() == std::io::ErrorKind::AddrInUse => {
+                    tokio::task::yield_now().await
+                }
+                Err(err) => panic!("rebind auth check listener: {err}"),
+            }
+        }
+    })
+    .await
+    .expect("gateway abort left the check listener running");
+}
+
 fn write_stdio_e2e_script(dir: &Path) -> PathBuf {
     let script_path = dir.join("e2e_stdio_mcp.py");
     let script = r#"import json, os, subprocess, sys, time

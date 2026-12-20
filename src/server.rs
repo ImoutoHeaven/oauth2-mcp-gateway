@@ -27,6 +27,7 @@ use tokio::net::TcpListener;
 use tokio::sync::{Notify, Semaphore};
 use tokio::task::{JoinHandle, JoinSet};
 use tokio_util::sync::CancellationToken;
+use tokio_util::task::AbortOnDropHandle;
 use url::{Host, Url};
 
 const MAX_CONCURRENT_CONNECTIONS: usize = 256;
@@ -394,9 +395,12 @@ pub async fn serve_with_listeners(
             let digest = Arc::new(CheckTokenDigest(sha256_bytes(&ac.check_token)));
             let chk_oauth = Arc::clone(&oauth);
             let chk_shutdown = shutdown.clone();
-            Some(tokio::spawn(async move {
-                run_auth_check_loop(chk_listener, chk_oauth, digest, chk_shutdown).await;
-            }))
+            Some(AbortOnDropHandle::new(tokio::spawn(run_auth_check_loop(
+                chk_listener,
+                chk_oauth,
+                digest,
+                chk_shutdown,
+            ))))
         }
         (None, UpstreamSettings::Http(settings)) if settings.auth_context.is_some() => {
             return Err("missing loopback listener for upstream.auth_context".to_owned());

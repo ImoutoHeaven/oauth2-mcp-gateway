@@ -1215,6 +1215,9 @@ struct StdioSession {
     active_requests: Arc<AtomicUsize>,
     last_client_active_ms: AtomicU64,
     last_client_seq: AtomicU64,
+    #[cfg(unix)]
+    child: tokio::sync::Mutex<Option<ChildProcessGroup>>,
+    #[cfg(not(unix))]
     child: tokio::sync::Mutex<Option<Child>>,
     #[cfg(windows)]
     job: Mutex<Option<WindowsJobObject>>,
@@ -2768,7 +2771,7 @@ impl StdioSession {
                 .stdin(Stdio::piped())
                 .stdout(Stdio::piped())
                 .stderr(Stdio::null())
-                .kill_on_drop(true);
+                .kill_on_drop(!cfg!(unix));
             if let Some(cwd) = &inner.settings.cwd {
                 cmd.current_dir(cwd);
             }
@@ -2907,25 +2910,17 @@ impl StdioSession {
             }
         }
 
-        let Some(stdin) = child.stdin.take() else {
+        let stdin = child.stdin.take();
+        let stdout = child.stdout.take();
+        #[cfg(unix)]
+        let mut child = ChildProcessGroup::new(child);
+        let missing = if stdin.is_none() { "stdin" } else { "stdout" };
+        let (Some(stdin), Some(stdout)) = (stdin, stdout) else {
             #[cfg(windows)]
             reap_failed_windows_spawn(inner, &grant_id, child, job, reservation).await;
-            #[cfg(not(windows))]
-            {
-                let _ = child.kill().await;
-                let _ = child.wait().await;
-            }
-            return Err("failed to capture child stdin".to_owned());
-        };
-        let Some(stdout) = child.stdout.take() else {
-            #[cfg(windows)]
-            reap_failed_windows_spawn(inner, &grant_id, child, job, reservation).await;
-            #[cfg(not(windows))]
-            {
-                let _ = child.kill().await;
-                let _ = child.wait().await;
-            }
-            return Err("failed to capture child stdout".to_owned());
+            #[cfg(unix)]
+            child.kill_and_reap().await;
+            return Err(format!("failed to capture child {missing}"));
         };
 
         let (stdin_tx, stdin_rx) =
@@ -3374,22 +3369,7 @@ impl StdioSession {
         let mut child_guard = self.child.lock().await;
         if let Some(mut child) = child_guard.take() {
             #[cfg(unix)]
-            {
-                let raw_pid_opt = child
-                    .id()
-                    .and_then(|p| libc::pid_t::try_from(p).ok())
-                    .filter(|&p| p > 1);
-                if let Some(raw_pid) = raw_pid_opt {
-                    // Keep raw_pid unreaped via WNOWAIT until SIGKILL finishes so -raw_pid cannot be reused.
-                    wait_unreaped_exit(raw_pid, STDIN_GRACE_WAIT).await;
-                    signal_process_group(raw_pid, libc::SIGTERM);
-                    wait_unreaped_exit(raw_pid, SIGTERM_WAIT).await;
-                    signal_process_group(raw_pid, libc::SIGKILL);
-                    let _ = child.wait().await;
-                } else {
-                    let _ = child.wait().await;
-                }
-            }
+            child.terminate().await;
 
             #[cfg(windows)]
             {
@@ -3420,50 +3400,88 @@ impl StdioSession {
 }
 
 #[cfg(unix)]
-fn poll_unreaped_exit(raw_pid: libc::pid_t) -> bool {
-    loop {
-        let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
-        let rc = unsafe {
-            libc::waitid(
-                libc::P_PID,
-                raw_pid as libc::id_t,
-                &mut info,
-                libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
-            )
-        };
-        if rc == 0 {
-            #[cfg(any(target_os = "linux", target_os = "android"))]
-            let has_pid = unsafe { info.si_pid() != 0 };
-            #[cfg(all(unix, not(any(target_os = "linux", target_os = "android"))))]
-            let has_pid = info.si_pid != 0;
-            return info.si_signo != 0 || has_pid;
-        }
-        if io::Error::last_os_error().raw_os_error() != Some(libc::EINTR) {
+struct ChildProcessGroup {
+    leader: Child,
+    pgid: Option<libc::pid_t>,
+}
+
+#[cfg(unix)]
+impl ChildProcessGroup {
+    fn new(leader: Child) -> Self {
+        let pgid = leader
+            .id()
+            .and_then(|pid| libc::pid_t::try_from(pid).ok())
+            .filter(|&pid| pid > 1);
+        Self { leader, pgid }
+    }
+
+    // WNOWAIT keeps the group ID reserved until the last signal. If the
+    // leader was already reaped, its ID no longer belongs to this session.
+    fn leader_exited(&mut self) -> bool {
+        let Some(pgid) = self.pgid else { return true };
+        loop {
+            let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+            let rc = unsafe {
+                libc::waitid(
+                    libc::P_PID,
+                    pgid as libc::id_t,
+                    &mut info,
+                    libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
+                )
+            };
+            if rc == 0 {
+                #[cfg(any(target_os = "linux", target_os = "android"))]
+                let has_pid = unsafe { info.si_pid() != 0 };
+                #[cfg(not(any(target_os = "linux", target_os = "android")))]
+                let has_pid = info.si_pid != 0;
+                return info.si_signo != 0 || has_pid;
+            }
+            match io::Error::last_os_error().raw_os_error() {
+                Some(libc::EINTR) => continue,
+                Some(libc::ECHILD) => self.pgid = None,
+                _ => {}
+            }
             return true;
         }
     }
+
+    async fn wait_unreaped_exit(&mut self, timeout: Duration) {
+        let deadline = Instant::now() + timeout;
+        while !self.leader_exited() && Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    }
+
+    async fn terminate(&mut self) {
+        self.wait_unreaped_exit(STDIN_GRACE_WAIT).await;
+        if let Some(pgid) = self.pgid {
+            unsafe {
+                libc::kill(-pgid, libc::SIGTERM);
+            }
+            self.wait_unreaped_exit(SIGTERM_WAIT).await;
+        }
+        self.kill_and_reap().await;
+    }
+
+    fn kill_group(&mut self) {
+        self.leader_exited();
+        if let Some(pgid) = self.pgid.take() {
+            unsafe {
+                libc::kill(-pgid, libc::SIGKILL);
+            }
+        }
+    }
+
+    async fn kill_and_reap(&mut self) {
+        self.kill_group();
+        let _ = self.leader.wait().await;
+    }
 }
 
 #[cfg(unix)]
-async fn wait_unreaped_exit(raw_pid: libc::pid_t, timeout: Duration) {
-    if raw_pid <= 1 {
-        return;
-    }
-    let deadline = Instant::now() + timeout;
-    loop {
-        if poll_unreaped_exit(raw_pid) || Instant::now() >= deadline {
-            return;
-        }
-        tokio::time::sleep(Duration::from_millis(5)).await;
-    }
-}
-
-#[cfg(unix)]
-fn signal_process_group(raw_pid: libc::pid_t, sig: libc::c_int) {
-    if raw_pid > 1 {
-        unsafe {
-            let _ = libc::kill(-raw_pid, sig);
-        }
+impl Drop for ChildProcessGroup {
+    fn drop(&mut self) {
+        self.kill_group();
     }
 }
 
@@ -7247,6 +7265,86 @@ time.sleep(120)
         let table = up.inner.table.lock().unwrap();
         assert_eq!(table.used_slots(), 0);
         assert!(table.live_sessions.is_empty());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn reaped_stdio_leader_disarms_group_signals() {
+        let child = Command::new(TEST_SH)
+            .args(["-c", "exit 0"])
+            .process_group(0)
+            .spawn()
+            .unwrap();
+        let mut group = ChildProcessGroup::new(child);
+        assert!(group.pgid.is_some());
+        assert!(group.leader.wait().await.unwrap().success());
+        assert!(group.leader_exited());
+        assert!(group.pgid.take().is_none());
+    }
+
+    #[cfg(unix)]
+    async fn assert_group_exits_on_drop(interrupt_shutdown: bool) {
+        let dir = tempfile::tempdir().unwrap();
+        let up = StdioUpstream::new(StdioUpstreamSettings {
+            command: TEST_SH.into(),
+            args: vec!["-c".into(), "sleep 10 & echo ready > started; wait".into()],
+            env: Default::default(),
+            cwd: Some(dir.path().to_owned()),
+            max_sessions: 1,
+            session_idle_secs: 60,
+        })
+        .unwrap();
+        let slot = acquire_slot(&up.inner, "g").await.unwrap();
+        let (session, mut guard) = StdioSession::spawn(&up.inner, "g".into(), 0, slot)
+            .await
+            .unwrap();
+        {
+            let mut table = up.inner.table.lock().unwrap();
+            table.sessions.insert("s".into(), Arc::clone(&session));
+            guard.commit(&mut table);
+        }
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while !dir.path().join("started").exists() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap();
+        // The shell and its helper both hold stdout. The reader releases this
+        // last reference only once the pipe closes, even if a zombie remains.
+        let reader = Arc::downgrade(&session.terminal_error);
+        assert_eq!(reader.strong_count(), 2);
+        if interrupt_shutdown {
+            let mut stop = Box::pin(up.shutdown());
+            tokio::select! {
+                _ = &mut stop => panic!("expected shutdown to wait for the child"),
+                _ = session.writer_cancel.cancelled() => {}
+            }
+            assert!(session.child.try_lock().is_err());
+            drop(stop);
+            assert!(session.child.lock().await.is_none());
+        }
+        drop(session);
+        drop(up);
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while reader.upgrade().is_some() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("stdio helper kept stdout open after upstream drop");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn upstream_drop_terminates_stdio_group() {
+        assert_group_exits_on_drop(false).await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn interrupted_shutdown_terminates_stdio_group() {
+        assert_group_exits_on_drop(true).await;
     }
 
     #[cfg(unix)]

@@ -203,13 +203,16 @@ function Write-LogLine([string]$line) {{
     [System.IO.File]::AppendAllText($progressLog, $text, $utf8NoBom)
 }}
 
-if (Test-Path -LiteralPath {_ps_quote(py_win)}) {{
-    $pyOut = @(& {_ps_quote(py_win)} -c "import sys; print(sys.version)" 2>&1)
-    $pyRc = $LASTEXITCODE
-    $global:LASTEXITCODE = 0
-    Write-LogLine ("py38 probe exit=" + $pyRc + " out=" + ($pyOut -join ' | '))
-}} else {{
-    Write-LogLine ("py38 probe missing: " + {_ps_quote(py_win)})
+if (-not (Test-Path -LiteralPath {_ps_quote(py_win)} -PathType Leaf)) {{
+    Write-LogLine ("FAIL: missing Python 3.8.10: " + {_ps_quote(py_win)})
+    exit 1
+}}
+$pyOut = @(& {_ps_quote(py_win)} -c "import sys; print('%d.%d.%d' % sys.version_info[:3])" 2>&1)
+$pyRc = $LASTEXITCODE
+Write-LogLine ("py38 probe exit=" + $pyRc + " out=" + ($pyOut -join ' | '))
+if (($pyRc -ne 0) -or ($pyOut.Count -ne 1) -or ($pyOut[0] -cne '3.8.10')) {{
+    Write-LogLine 'FAIL: Python 3.8.10 did not start correctly'
+    exit 1
 }}
 
 function Invoke-WithTimeout([string]$cmdArgs, [int]$timeoutSec) {{

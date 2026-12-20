@@ -180,6 +180,11 @@ class Tier3GatewayTests(unittest.TestCase):
         self.assertIn("-EnvPrefix GATEWAY -MinPassed 3", script)
         self.assertIn("oauth2-mcp-gateway-ci-win7", script)
         self.assertIn("GATEWAY_TEST_PYTHON", script)
+        probe = script[script.index("FAIL: missing Python"):script.index("function Invoke-WithTimeout")]
+        self.assertIn("sys.version_info[:3]", probe)
+        self.assertIn("$pyRc -ne 0", probe)
+        self.assertIn("$pyOut[0] -cne '3.8.10'", probe)
+        self.assertEqual(probe.count("exit 1"), 2)
         self.assertIn("GATEWAY_TEST_WORKSPACE", script)
         self.assertIn("^PASS: unprivileged Windows contract tests passed", script)
         self.assertIn(r"panicked at|test result: FAILED\.", script)
