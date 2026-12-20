@@ -222,6 +222,28 @@ class Tier3GatewayTests(unittest.TestCase):
             with self.assertRaises(FileNotFoundError):
                 runner.audit_guest_logs(directory, win_manifest())
 
+    def test_windows_unprivileged_launch_and_exit_evidence(self):
+        ps1 = (CI / "run-windows-unprivileged.ps1").read_text(encoding="utf-8")
+        self.assertIn("$useScheduledTask = [Environment]::OSVersion.Version -lt [Version]'6.2'", ps1)
+        _, setup, launch = ps1.split("    if ($useScheduledTask) {")
+        legacy, desktop = launch.split("\n    } else {", 1)
+        desktop, checks = desktop.split("\n    }\n", 1)
+        self.assertIn("secedit /configure (grant)", setup.split("\n    }\n", 1)[0])
+        self.assertIn("schtasks /run", legacy)
+        self.assertIn("if ($policyModified)", checks)
+        self.assertIn("secedit /configure (restore)", checks)
+        self.assertNotIn("secedit", desktop)
+        self.assertNotIn("schtasks", desktop)
+        for step in ("$start.LoadUserProfile = $false", "$start.UserName = $userName",
+                     "$start.Password = $secret", "$start.EnvironmentVariables.Clear()",
+                     "$process.WaitForExit(300000)", "stop test process tree", "$process.WaitForExit(10000)",
+                     "$launcherExit = $process.ExitCode", "$process.Dispose()", "$secret.Dispose()"):
+            self.assertIn(step, desktop)
+        self.assertIn("exit /b %rc%", setup)
+        self.assertIn("$launcherExit -ne $rc", checks)
+        self.assertIn("if ($rc -ne 0)", checks)
+        self.assertIn("Remove-TestProfile $sid", checks)
+
     def test_windows_unprivileged_ps1_avoids_throw_finally_false_green(self):
         ps1 = (CI / "run-windows-unprivileged.ps1").read_text(encoding="utf-8")
         self.assertIn("$exitCode = 0", ps1)
