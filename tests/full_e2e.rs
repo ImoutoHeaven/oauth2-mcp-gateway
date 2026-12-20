@@ -1,5 +1,9 @@
 mod common;
 
+#[cfg(all(windows, target_env = "msvc", feature = "legacy-windows"))]
+#[path = "../src/win7_ole32_thunk.rs"]
+mod win7_ole32_thunk;
+
 use bytes::Bytes;
 use common::{
     TestClient, channel_body, make_client, process_exists, python_executable, spawn_gateway,
@@ -1026,7 +1030,10 @@ async fn e2e_stdio_grant_isolation_revocation_process_reap_and_cli_smoke() {
         .expect("run check on temp stdio config");
     assert!(check_tmp.status.success());
 
-    let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let manifest_dir = std::env::var_os("GATEWAY_TEST_WORKSPACE")
+        .filter(|v| !v.is_empty())
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")));
     let ex_http_path = manifest_dir.join("examples/gateway-http.json");
     let ex_stdio_path = manifest_dir.join("examples/gateway-stdio.json");
 
@@ -2004,7 +2011,10 @@ async fn e2e_auth_context_delegation_loopback_check_and_status_decoupling() {
 #[test]
 fn examples_gateway_http_and_stdio_pass_cli_check_subcommand() {
     let bin = env!("CARGO_BIN_EXE_oauth2-mcp-gateway");
-    let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let manifest_dir = std::env::var_os("GATEWAY_TEST_WORKSPACE")
+        .filter(|v| !v.is_empty())
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")));
     let owner_hash = fast_owner_hash();
 
     for example_rel in ["examples/gateway-http.json", "examples/gateway-stdio.json"] {

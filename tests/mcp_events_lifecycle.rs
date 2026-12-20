@@ -1,5 +1,9 @@
 mod common;
 
+#[cfg(all(windows, target_env = "msvc", feature = "legacy-windows"))]
+#[path = "../src/win7_ole32_thunk.rs"]
+mod win7_ole32_thunk;
+
 use bytes::Bytes;
 use common::{TestClient, make_client, python_executable, spawn_http1_harness, wait_process_gone};
 use http::{HeaderMap, Method, Request, Response, StatusCode, header};

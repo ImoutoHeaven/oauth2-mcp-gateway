@@ -731,7 +731,17 @@ type WindowsSpawnHook =
     Box<dyn Fn(WindowsSpawnStage, &WindowsJobObject, &Child) -> Result<(), String> + Send + Sync>;
 
 #[cfg(windows)]
-struct WindowsJobObject(windows_sys::Win32::Foundation::HANDLE);
+enum WindowsJobObject {
+    Job(windows_sys::Win32::Foundation::HANDLE),
+    #[cfg(feature = "legacy-windows")]
+    // shortcut: under ToolHelpFallback, a grandchild whose intermediate parent already exited
+    // before shutdown cannot be guaranteed killed; run outside a restrictive Win7 parent Job.
+    ToolHelpFallback {
+        root: windows_sys::Win32::Foundation::HANDLE,
+        root_pid: u32,
+        root_creation_time: u64,
+    },
+}
 
 #[cfg(windows)]
 unsafe impl Send for WindowsJobObject {}
@@ -775,24 +785,304 @@ impl WindowsJobObject {
             return Err(format!("SetInformationJobObject failed: {err}"));
         }
 
-        Ok(Self(job))
+        Ok(Self::Job(job))
     }
 
     fn assign(&self, child: &Child) -> Result<(), String> {
+        self.assign_raw(child).map_err(|e| e.1)
+    }
+
+    fn assign_raw(&self, child: &Child) -> Result<(), (Option<i32>, String)> {
         use windows_sys::Win32::Foundation::HANDLE;
         use windows_sys::Win32::System::JobObjects::AssignProcessToJobObject;
+
+        let Self::Job(job) = self else {
+            return Ok(());
+        };
+        let raw_handle = child
+            .raw_handle()
+            .ok_or_else(|| (None, "child process handle unavailable".to_owned()))?;
+        let assigned = unsafe { AssignProcessToJobObject(*job, raw_handle as HANDLE) };
+        if assigned == 0 {
+            let err = io::Error::last_os_error();
+            return Err((
+                err.raw_os_error(),
+                format!("AssignProcessToJobObject failed: {err}"),
+            ));
+        }
+        Ok(())
+    }
+
+    #[cfg(feature = "legacy-windows")]
+    fn create_toolhelp_fallback(child: &Child) -> Result<Self, String> {
+        use windows_sys::Win32::Foundation::HANDLE;
+        use windows_sys::Win32::System::Threading::{
+            DUPLICATE_SAME_ACCESS, DuplicateHandle, GetCurrentProcess,
+        };
 
         let raw_handle = child
             .raw_handle()
             .ok_or_else(|| "child process handle unavailable".to_owned())?;
-        let assigned = unsafe { AssignProcessToJobObject(self.0, raw_handle as HANDLE) };
-        if assigned == 0 {
+        let root_pid = child
+            .id()
+            .ok_or_else(|| "child process ID unavailable".to_owned())?;
+        let mut root: HANDLE = std::ptr::null_mut();
+        let current = unsafe { GetCurrentProcess() };
+        if unsafe {
+            DuplicateHandle(
+                current,
+                raw_handle as HANDLE,
+                current,
+                &mut root,
+                0,
+                0,
+                DUPLICATE_SAME_ACCESS,
+            )
+        } == 0
+        {
             return Err(format!(
-                "AssignProcessToJobObject failed: {}",
+                "DuplicateHandle failed for ToolHelpFallback: {}",
                 io::Error::last_os_error()
             ));
         }
-        Ok(())
+        let root_creation_time = match win7_process_creation_time(root) {
+            Ok(ts) => ts,
+            Err(err) => {
+                unsafe {
+                    windows_sys::Win32::Foundation::CloseHandle(root);
+                }
+                return Err(format!(
+                    "GetProcessTimes failed for ToolHelpFallback: {err}"
+                ));
+            }
+        };
+        Ok(Self::ToolHelpFallback {
+            root,
+            root_pid,
+            root_creation_time,
+        })
+    }
+}
+
+#[cfg(any(all(windows, feature = "legacy-windows"), test))]
+fn windows_ancestry_verified<T>(
+    root: (u32, u64),
+    edges: Vec<(u32, u32)>,
+    mut pins: std::collections::HashMap<u32, io::Result<T>>,
+    birth: impl Fn(&T) -> u64,
+) -> Vec<(u32, io::Result<T>)> {
+    let mut ancestry = std::collections::HashMap::from([(root.0, Some(root.1))]);
+    let mut result = Vec::new();
+    for (parent, pid) in edges {
+        let Some(&parent_born) = ancestry.get(&parent) else {
+            continue;
+        };
+        let unverified = || {
+            io::Error::new(
+                io::ErrorKind::WouldBlock,
+                "process ancestry changed during enumeration",
+            )
+        };
+        let pin = pins.remove(&pid).unwrap_or_else(|| Err(unverified()));
+        let (start, pin) = match (parent_born, pin) {
+            (_, Err(error)) => (None, Err(error)),
+            (None, _) => (None, Err(unverified())),
+            (Some(parent), Ok(pin)) => {
+                let start = birth(&pin);
+                if start < parent {
+                    continue;
+                }
+                (Some(start), Ok(pin))
+            }
+        };
+        ancestry.insert(pid, start);
+        result.push((pid, pin));
+    }
+    result
+}
+
+#[cfg(all(windows, feature = "legacy-windows"))]
+fn win7_process_creation_time(process: windows_sys::Win32::Foundation::HANDLE) -> io::Result<u64> {
+    use windows_sys::Win32::Foundation::FILETIME;
+    use windows_sys::Win32::System::Threading::GetProcessTimes;
+
+    let mut creation = FILETIME::default();
+    let mut exit = FILETIME::default();
+    let mut kernel = FILETIME::default();
+    let mut user = FILETIME::default();
+    if unsafe { GetProcessTimes(process, &mut creation, &mut exit, &mut kernel, &mut user) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok((u64::from(creation.dwHighDateTime) << 32) | u64::from(creation.dwLowDateTime))
+}
+
+#[cfg(all(windows, feature = "legacy-windows"))]
+fn win7_kill_process_tree(
+    root: windows_sys::Win32::Foundation::HANDLE,
+    root_pid: u32,
+    root_creation_time: u64,
+) {
+    use std::collections::{HashMap, HashSet, VecDeque};
+    use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+    use windows_sys::Win32::Foundation::{
+        ERROR_INVALID_PARAMETER, ERROR_NO_MORE_FILES, INVALID_HANDLE_VALUE, STILL_ACTIVE,
+        WAIT_OBJECT_0,
+    };
+    use windows_sys::Win32::System::Diagnostics::ToolHelp::{
+        CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW,
+        TH32CS_SNAPPROCESS,
+    };
+    use windows_sys::Win32::System::Threading::{
+        GetExitCodeProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE,
+        PROCESS_TERMINATE, TerminateProcess, WaitForSingleObject,
+    };
+
+    fn has_entry(ok: i32) -> io::Result<bool> {
+        if ok != 0 {
+            return Ok(true);
+        }
+        let err = io::Error::last_os_error();
+        if err.raw_os_error() == Some(ERROR_NO_MORE_FILES as i32) {
+            Ok(false)
+        } else {
+            Err(err)
+        }
+    }
+
+    fn descendants(root: u32) -> io::Result<Vec<(u32, u32)>> {
+        let raw = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
+        if raw == INVALID_HANDLE_VALUE {
+            return Err(io::Error::last_os_error());
+        }
+        let snap = unsafe { OwnedHandle::from_raw_handle(raw) };
+        let mut entry = PROCESSENTRY32W {
+            dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32,
+            ..Default::default()
+        };
+        let mut children: HashMap<u32, Vec<u32>> = HashMap::new();
+        let mut more = has_entry(unsafe { Process32FirstW(snap.as_raw_handle(), &mut entry) })?;
+        while more {
+            if entry.th32ProcessID != 0 {
+                children
+                    .entry(entry.th32ParentProcessID)
+                    .or_default()
+                    .push(entry.th32ProcessID);
+            }
+            more = has_entry(unsafe { Process32NextW(snap.as_raw_handle(), &mut entry) })?;
+        }
+        let mut visited = HashSet::from([root]);
+        let mut queue = VecDeque::from([root]);
+        let mut edges = Vec::new();
+        while let Some(parent) = queue.pop_front() {
+            if let Some(ids) = children.remove(&parent) {
+                for child in ids {
+                    if visited.insert(child) {
+                        edges.push((parent, child));
+                        queue.push_back(child);
+                    }
+                }
+            }
+        }
+        Ok(edges)
+    }
+
+    fn open_proc(pid: u32, rights: u32) -> io::Result<OwnedHandle> {
+        let raw = unsafe { OpenProcess(rights, 0, pid) };
+        if raw.is_null() {
+            Err(io::Error::last_os_error())
+        } else {
+            Ok(unsafe { OwnedHandle::from_raw_handle(raw) })
+        }
+    }
+
+    fn gone(error: &io::Error) -> bool {
+        error.raw_os_error() == Some(ERROR_INVALID_PARAMETER as i32)
+    }
+
+    fn signaled(handle: windows_sys::Win32::Foundation::HANDLE) -> bool {
+        unsafe { WaitForSingleObject(handle, 0) == WAIT_OBJECT_0 }
+    }
+
+    struct Pin {
+        process: OwnedHandle,
+        can_wait: bool,
+        born: u64,
+    }
+
+    impl Pin {
+        fn open(pid: u32) -> io::Result<Self> {
+            let (process, can_wait) =
+                match open_proc(pid, PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE) {
+                    Ok(process) => (process, true),
+                    Err(error) if !gone(&error) => {
+                        (open_proc(pid, PROCESS_QUERY_LIMITED_INFORMATION)?, false)
+                    }
+                    Err(error) => return Err(error),
+                };
+            let born = win7_process_creation_time(process.as_raw_handle())?;
+            Ok(Self {
+                process,
+                can_wait,
+                born,
+            })
+        }
+
+        fn exited(&self) -> bool {
+            if self.can_wait {
+                return signaled(self.process.as_raw_handle());
+            }
+            let mut code = 0;
+            unsafe {
+                GetExitCodeProcess(self.process.as_raw_handle(), &mut code) != 0
+                    && code != STILL_ACTIVE as u32
+            }
+        }
+    }
+
+    let _ = unsafe { TerminateProcess(root, 1) };
+    let deadline = Instant::now() + Duration::from_millis(500);
+    loop {
+        let mut remaining = !signaled(root);
+        let Ok(first) = descendants(root_pid) else {
+            return;
+        };
+        let pins: HashMap<u32, io::Result<Pin>> = first
+            .into_iter()
+            .map(|(_, pid)| (pid, Pin::open(pid)))
+            .collect();
+        let Ok(second) = descendants(root_pid) else {
+            return;
+        };
+        for (child, candidate) in
+            windows_ancestry_verified((root_pid, root_creation_time), second, pins, |p| p.born)
+        {
+            match candidate {
+                Ok(pin) if !pin.exited() => {
+                    if let Ok(h) = open_proc(child, PROCESS_TERMINATE) {
+                        let _ = unsafe { TerminateProcess(h.as_raw_handle(), 1) };
+                    }
+                    remaining = true;
+                }
+                Err(_) => {
+                    let exited = match open_proc(child, PROCESS_SYNCHRONIZE) {
+                        Ok(p) => signaled(p.as_raw_handle()),
+                        Err(e) => gone(&e),
+                    };
+                    if !exited {
+                        remaining = true;
+                    }
+                }
+                _ => {}
+            }
+        }
+        if !remaining {
+            return;
+        }
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return;
+        }
+        std::thread::sleep(left.min(Duration::from_millis(10)));
     }
 }
 
@@ -867,11 +1157,29 @@ fn resume_windows_child(child: &Child) -> Result<(), String> {
 #[cfg(windows)]
 impl Drop for WindowsJobObject {
     fn drop(&mut self) {
-        if !self.0.is_null() {
-            unsafe {
-                windows_sys::Win32::Foundation::CloseHandle(self.0);
+        match self {
+            Self::Job(handle) => {
+                if !handle.is_null() {
+                    unsafe {
+                        windows_sys::Win32::Foundation::CloseHandle(*handle);
+                    }
+                    *handle = std::ptr::null_mut();
+                }
             }
-            self.0 = std::ptr::null_mut();
+            #[cfg(feature = "legacy-windows")]
+            Self::ToolHelpFallback {
+                root,
+                root_pid,
+                root_creation_time,
+            } => {
+                if !root.is_null() {
+                    win7_kill_process_tree(*root, *root_pid, *root_creation_time);
+                    unsafe {
+                        windows_sys::Win32::Foundation::CloseHandle(*root);
+                    }
+                    *root = std::ptr::null_mut();
+                }
+            }
         }
     }
 }
@@ -2414,57 +2722,194 @@ impl StdioSession {
         mut reservation: SlotReservation,
     ) -> Result<(Arc<Self>, EphemeralGuard), String> {
         #[cfg(windows)]
-        let job = WindowsJobObject::create()?;
+        let mut job = WindowsJobObject::create()?;
 
-        let mut cmd = Command::new(&inner.settings.command);
-        cmd.env_clear();
-        for &key in SAFE_ENV_ALLOWLIST {
-            if let Some(val) = std::env::var_os(key) {
-                cmd.env(key, val);
-            }
-        }
-        cmd.args(&inner.settings.args)
-            .envs(&inner.settings.env)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .kill_on_drop(true);
-        if let Some(cwd) = &inner.settings.cwd {
-            cmd.current_dir(cwd);
-        }
-
-        #[cfg(unix)]
-        unsafe {
-            cmd.pre_exec(|| {
-                if libc::setsid() < 0 {
-                    return Err(io::Error::last_os_error());
+        let build_cmd = |_extra_flags: u32| {
+            let mut cmd = Command::new(&inner.settings.command);
+            cmd.env_clear();
+            for &key in SAFE_ENV_ALLOWLIST {
+                if let Some(val) = std::env::var_os(key) {
+                    cmd.env(key, val);
                 }
-                Ok(())
-            });
-        }
+            }
+            cmd.args(&inner.settings.args)
+                .envs(&inner.settings.env)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null())
+                .kill_on_drop(true);
+            if let Some(cwd) = &inner.settings.cwd {
+                cmd.current_dir(cwd);
+            }
 
-        #[cfg(windows)]
-        cmd.creation_flags(windows_sys::Win32::System::Threading::CREATE_SUSPENDED);
+            #[cfg(unix)]
+            unsafe {
+                cmd.pre_exec(|| {
+                    if libc::setsid() < 0 {
+                        return Err(io::Error::last_os_error());
+                    }
+                    Ok(())
+                });
+            }
 
-        let mut child = cmd
+            #[cfg(windows)]
+            cmd.creation_flags(
+                windows_sys::Win32::System::Threading::CREATE_SUSPENDED | _extra_flags,
+            );
+            cmd
+        };
+
+        let mut child = build_cmd(0)
             .spawn()
             .map_err(|e| format!("failed to spawn upstream process: {e}"))?;
 
         #[cfg(windows)]
         {
-            let started = (|| {
+            let access_denied = windows_sys::Win32::Foundation::ERROR_ACCESS_DENIED as i32;
+            let assign_result = (|| -> Result<Option<(Option<i32>, String)>, String> {
                 #[cfg(test)]
                 if let Some(hook) = inner.spawn_hook.lock().unwrap().as_ref() {
                     hook(WindowsSpawnStage::BeforeAssign, &job, &child)?;
                 }
-                job.assign(&child)?;
+                match job.assign_raw(&child) {
+                    Ok(()) => Ok(None),
+                    Err(err) => Ok(Some(err)),
+                }
+            })();
+
+            let assign_err = match assign_result {
+                Ok(err) => err,
+                Err(err) => {
+                    reap_failed_windows_spawn(inner, &grant_id, child, job, reservation).await;
+                    return Err(err);
+                }
+            };
+
+            if let Some((raw_code, msg)) = assign_err {
+                #[cfg(feature = "legacy-windows")]
+                {
+                    if raw_code == Some(access_denied) {
+                        // Terminate and reap the first suspended child before retrying.
+                        let _ = child.start_kill();
+                        let _ = child.wait().await;
+                        match build_cmd(
+                            windows_sys::Win32::System::Threading::CREATE_BREAKAWAY_FROM_JOB,
+                        )
+                        .spawn()
+                        {
+                            Ok(mut breakaway_child) => match job.assign_raw(&breakaway_child) {
+                                Ok(()) => {
+                                    child = breakaway_child;
+                                }
+                                Err((bw_code, _)) if bw_code == Some(access_denied) => {
+                                    let _ = breakaway_child.start_kill();
+                                    let _ = breakaway_child.wait().await;
+                                    match build_cmd(0).spawn() {
+                                        Ok(fallback_child) => {
+                                            match WindowsJobObject::create_toolhelp_fallback(
+                                                &fallback_child,
+                                            ) {
+                                                Ok(fallback_job) => {
+                                                    drop(job);
+                                                    job = fallback_job;
+                                                    child = fallback_child;
+                                                }
+                                                Err(fb_err) => {
+                                                    reap_failed_windows_spawn(
+                                                        inner,
+                                                        &grant_id,
+                                                        fallback_child,
+                                                        job,
+                                                        reservation,
+                                                    )
+                                                    .await;
+                                                    return Err(fb_err);
+                                                }
+                                            }
+                                        }
+                                        Err(e) => {
+                                            drop(job);
+                                            let _ = reservation.into_terminating();
+                                            return Err(format!(
+                                                "failed to spawn upstream process (ToolHelpFallback): {e}"
+                                            ));
+                                        }
+                                    }
+                                }
+                                Err((_, bw_msg)) => {
+                                    reap_failed_windows_spawn(
+                                        inner,
+                                        &grant_id,
+                                        breakaway_child,
+                                        job,
+                                        reservation,
+                                    )
+                                    .await;
+                                    return Err(bw_msg);
+                                }
+                            },
+                            Err(e) if e.raw_os_error() == Some(access_denied) => {
+                                match build_cmd(0).spawn() {
+                                    Ok(fallback_child) => {
+                                        match WindowsJobObject::create_toolhelp_fallback(
+                                            &fallback_child,
+                                        ) {
+                                            Ok(fallback_job) => {
+                                                drop(job);
+                                                job = fallback_job;
+                                                child = fallback_child;
+                                            }
+                                            Err(fb_err) => {
+                                                reap_failed_windows_spawn(
+                                                    inner,
+                                                    &grant_id,
+                                                    fallback_child,
+                                                    job,
+                                                    reservation,
+                                                )
+                                                .await;
+                                                return Err(fb_err);
+                                            }
+                                        }
+                                    }
+                                    Err(fb_spawn_err) => {
+                                        drop(job);
+                                        let _ = reservation.into_terminating();
+                                        return Err(format!(
+                                            "failed to spawn upstream process (ToolHelpFallback): {fb_spawn_err}"
+                                        ));
+                                    }
+                                }
+                            }
+                            Err(e) => {
+                                drop(job);
+                                let _ = reservation.into_terminating();
+                                return Err(format!(
+                                    "failed to spawn upstream process with breakaway: {e}"
+                                ));
+                            }
+                        }
+                    } else {
+                        reap_failed_windows_spawn(inner, &grant_id, child, job, reservation).await;
+                        return Err(msg);
+                    }
+                }
+                #[cfg(not(feature = "legacy-windows"))]
+                {
+                    let _ = (raw_code, access_denied);
+                    reap_failed_windows_spawn(inner, &grant_id, child, job, reservation).await;
+                    return Err(msg);
+                }
+            }
+
+            let resumed = (|| {
                 #[cfg(test)]
                 if let Some(hook) = inner.spawn_hook.lock().unwrap().as_ref() {
                     hook(WindowsSpawnStage::BeforeResume, &job, &child)?;
                 }
                 resume_windows_child(&child)
             })();
-            if let Err(err) = started {
+            if let Err(err) = resumed {
                 reap_failed_windows_spawn(inner, &grant_id, child, job, reservation).await;
                 return Err(err);
             }
@@ -6621,7 +7066,7 @@ time.sleep(120)
                     *observed.lock().unwrap() = Some(process_handle(child.id().unwrap()));
                     if stage == WindowsSpawnStage::BeforeAssign {
                         // Exercise the real assignment error, then the production failure cleanup.
-                        WindowsJobObject(std::ptr::null_mut()).assign(child)
+                        WindowsJobObject::Job(std::ptr::null_mut()).assign(child)
                     } else {
                         Err("injected ResumeThread failure".to_owned())
                     }
@@ -7727,5 +8172,32 @@ time.sleep(120)
         .await
         .unwrap();
         assert_eq!(budget.used(), 0);
+    }
+
+    #[test]
+    fn windows_ancestry_checks_pinned_edges_and_keeps_unknown_branches() {
+        let edges = vec![(1, 2), (1, 6), (1, 8), (2, 3), (2, 4), (4, 5), (6, 7)];
+        let pins = std::collections::HashMap::from([
+            (2, Ok(30)),
+            (3, Ok(45)),
+            (4, Ok(20)),
+            (5, Ok(50)),
+            (6, Err(io::Error::from(io::ErrorKind::PermissionDenied))),
+            (7, Ok(60)),
+        ]);
+        let rows: Vec<_> = windows_ancestry_verified((1, 10), edges, pins, |n| *n)
+            .into_iter()
+            .map(|(pid, p)| (pid, p.ok()))
+            .collect();
+        assert_eq!(
+            rows,
+            [
+                (2, Some(30)),
+                (6, None),
+                (8, None),
+                (3, Some(45)),
+                (7, None)
+            ]
+        );
     }
 }

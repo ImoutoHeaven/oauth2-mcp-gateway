@@ -1,4 +1,8 @@
 use clap::{Parser, Subcommand};
+
+#[cfg(all(windows, target_env = "msvc", feature = "legacy-windows"))]
+#[path = "win7_ole32_thunk.rs"]
+mod win7_ole32_thunk;
 use oauth2_mcp_gateway::config::GatewayConfig;
 use oauth2_mcp_gateway::crypto::{PasswordVerifier, zeroize_bytes, zeroize_string};
 use std::path::PathBuf;

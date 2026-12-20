@@ -8,6 +8,10 @@ description = "OAuth 2.1 sidecar authentication gateway for HTTP and stdio MCP s
 repository = "https://github.com/ImoutoHeaven/oauth2-mcp-gateway"
 readme = "README.md"
 
+[features]
+default = []
+legacy-windows = []
+
 [dependencies]
 base64 = "0.22"
 bytes = "1"
@@ -35,7 +39,7 @@ rustls = { version = "0.23", default-features = false, features = ["ring", "tls1
 libc = "0.2"
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security", "Win32_Security_Authorization", "Win32_Storage_FileSystem", "Win32_System_Diagnostics_ToolHelp", "Win32_System_JobObjects", "Win32_System_SystemServices", "Win32_System_Threading"] }
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security", "Win32_Security_Authorization", "Win32_Storage_FileSystem", "Win32_System_Diagnostics_ToolHelp", "Win32_System_JobObjects", "Win32_System_LibraryLoader", "Win32_System_SystemServices", "Win32_System_Threading"] }
 
 [dev-dependencies]
 rustls = { version = "0.23", default-features = false, features = ["std"] }

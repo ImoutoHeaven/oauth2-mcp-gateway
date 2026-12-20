@@ -109,14 +109,22 @@ pub async fn spawn_gateway(
 }
 
 pub fn python_executable() -> &'static str {
-    #[cfg(windows)]
-    {
-        "python"
-    }
-    #[cfg(not(windows))]
-    {
-        "python3"
-    }
+    static PY: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    PY.get_or_init(|| {
+        if let Ok(path) = std::env::var("GATEWAY_TEST_PYTHON")
+            && !path.is_empty()
+        {
+            return path;
+        }
+        #[cfg(windows)]
+        {
+            "python".to_owned()
+        }
+        #[cfg(not(windows))]
+        {
+            "python3".to_owned()
+        }
+    })
 }
 
 pub fn process_exists(pid: u32) -> bool {
