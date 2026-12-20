@@ -162,3 +162,22 @@ Budget tests leave `40,000` additional bytes available while the original respon
   - Lines exceeding `1 MiB` continue buffering up to `512 MiB` only when at least one call is in flight and `ByteBudget` grants a non-blocking lease. A streaming top-level JSON scanner (tracking string escapes and brace depth `1`) locates `"method"` and the exact byte span of top-level `"id"`; completed large responses validate strict JSON syntax via zero-AST `serde::de::IgnoredAny` and splice the client `id` directly into the leased `Vec<u8>`.
   - Completed large responses retain their allocated capacity after ID rewriting and transfer its lease into downstream frames. They release that capacity when the final frame owner drops, without a separate shrinking allocation.
   - Any rejection before consuming the line's trailing `\n` (exceeding `512 MiB`, scanning top-level `"method"` past `1 MiB`, output past `1 MiB` with no active request, or exhausting `ByteBudget`) terminates the session and delivers the explicit error status and reason to all waiting JSON and SSE callers. Complete oversized `"method"` lines or unmatched response IDs are discarded in place while keeping the session open.
+
+## 5. Tier 3 legacy platforms and unprivileged contract
+
+- **`legacy-windows` build (`build.rs`, `src/win7_ole32_thunk.rs`)**:
+  - `Cargo.toml` defines an opt-in `legacy-windows` feature and enables `Win32_System_LibraryLoader` in `windows-sys`.
+  - When `GATEWAY_YY_THUNKS_OBJ` is set, `build.rs` links the object file and passes `/SUBSYSTEM:CONSOLE,6.01` on MSVC. When unset, `cargo check` and `cargo clippy --features legacy-windows` still succeed without external files.
+  - Because `YY_Thunks_for_Win7.obj` leaves `__imp_CoTaskMemAlloc` unresolved and pulls in `Ole32.lib` (which redirects to Win8+ `combase.dll` on newer SDKs), `src/win7_ole32_thunk.rs` is compiled directly into `src/main.rs`, `src/lib.rs` (`#[cfg(test)]`), and every integration test target under `#[cfg(all(windows, target_env = "msvc", feature = "legacy-windows"))]`. It forwards `CoTaskMemAlloc` to `ole32.dll` at runtime.
+  - `scripts/ci/check-win7-imports.py` verifies PE32+ OS/subsystem versions (`<= 6.1`) and checks every import and delay-import against `YY-Thunks` `Config/x64/6.1.7600.txt` for release, debug, and test executables.
+- **Win7 non-nested Job Object fallback (`src/upstream_stdio.rs`)**:
+  - Default builds keep `WindowsJobObject::Job(HANDLE)` fail-closed with no breakaway.
+  - Under `#[cfg(all(windows, feature = "legacy-windows"))]`, `WindowsJobObject` adds a `ToolHelpFallback { root, root_pid, root_creation_time }` variant. If `AssignProcessToJobObject` fails with `ERROR_ACCESS_DENIED`, `StdioSession::spawn` terminates and reaps the first suspended child, retries with `CREATE_SUSPENDED | CREATE_BREAKAWAY_FROM_JOB`, and if breakaway is also denied, spawns `CREATE_SUSPENDED` without a Job and records a duplicated root handle plus `GetProcessTimes` creation time.
+  - On `Drop`, `ToolHelpFallback` terminates the root and descendants verified via two-pass `ToolHelp32` snapshots and monotonic creation-time checks (`windows_ancestry_verified`), guarding against PID reuse. A grandchild whose intermediate parent exited before shutdown cannot be guaranteed killed under this fallback.
+- **Unprivileged contract (`tests/unprivileged.rs`)**:
+  - `tests/unprivileged.rs` has no `#[ignore]` attributes and is excluded by default from `scripts/ci/run-tests.py` (`--exclude-test unprivileged`).
+  - `scripts/ci/run-unix-unprivileged.sh` and `scripts/ci/run-windows-unprivileged.ps1` create an ephemeral standard user, provision owned/read-only/sticky/foreign fixtures via `GATEWAY_UNPRIV_*`, execute the test binary with `--min-passed 3`, and fail if user or directory cleanup leaves residue.
+  - Integration tests locating `examples/` check `GATEWAY_TEST_WORKSPACE` before `env!("CARGO_MANIFEST_DIR")`, and `tests/common/mod.rs` honors `GATEWAY_TEST_PYTHON` so prebuilt suites execute inside CentOS 7.9 and Windows 7 SP1 KVM guests.
+- **Root CA notes**:
+  - CentOS 7.9 uses `/etc/pki/tls/certs/ca-bundle.crt` from `ca-certificates` and supports `SSL_CERT_FILE` overrides.
+  - Windows CryptoAPI uses the OS root store and does not honor `SSL_CERT_FILE`.

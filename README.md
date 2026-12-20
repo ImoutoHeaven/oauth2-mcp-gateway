@@ -129,6 +129,23 @@ python3 scripts/ci/run-tests.py
 
 See [`docs/design.md`](docs/design.md) for request guards, OAuth 2.1 endpoint rules, single-tip refresh rotation, delegated authorization propagation, upstream session eviction, active byte budgets, and child process-group reaping.
 
+## Legacy platforms and unprivileged operation
+
+Default builds target current Linux, macOS, FreeBSD, Android, and Windows systems without conditional privilege changes. Two Tier 3 environments are also verified in CI:
+
+- **Linux 3.10+ / glibc 2.17 (CentOS 7.9)**: Static `x86_64-unknown-linux-musl` builds run on Linux 3.10 without a Cargo feature flag. CI gates targeted `store::` tests under `scripts/ci/seccomp-linux-3.10.json` and runs the prebuilt suite on CentOS 7.9 KVM (kernel 3.10, SELinux Enforcing, XFS). Ensure `ca-certificates` is installed so `/etc/pki/tls/certs/ca-bundle.crt` is present for HTTPS upstreams; `SSL_CERT_FILE` overrides the bundle path on Linux/Unix.
+- **Windows 7 SP1 / 8 / 8.1 x64 (`legacy-windows`)**: Opt-in source build only (no release archive is published). Download `YY-Thunks` `v1.2.3`, set `GATEWAY_YY_THUNKS_OBJ` to `objs\x64\YY_Thunks_for_Win7.obj`, and build with `--features legacy-windows`:
+
+```powershell
+$env:GATEWAY_YY_THUNKS_OBJ = "C:\path\to\YY_Thunks_for_Win7.obj"
+cargo build --release --locked --features legacy-windows
+python scripts/ci/check-win7-imports.py target/release/oauth2-mcp-gateway.exe C:\path\to\Config\x64\6.1.7600.txt
+```
+
+Windows 7 SP1 lacks nested Job Objects. When `AssignProcessToJobObject` fails with `ERROR_ACCESS_DENIED` under `legacy-windows`, stdio spawning terminates the suspended child, retries with `CREATE_BREAKAWAY_FROM_JOB`, and falls back to ToolHelp32 ancestry tracking if breakaway is also denied. Under that fallback, a grandchild whose intermediate parent already exited before shutdown cannot be guaranteed terminated; run outside a restrictive parent Job when strict tree cleanup is required. Keep Windows root certificates current for HTTPS upstreams (Windows CryptoAPI does not honor `SSL_CERT_FILE`).
+
+CI runs `tests/unprivileged.rs` under an ephemeral standard account (`scripts/ci/run-unix-unprivileged.sh` / `scripts/ci/run-windows-unprivileged.ps1`) on Ubuntu, Alpine (`amd64`/`arm64`, via `su-exec`), CentOS 7.9 KVM, FreeBSD 15.1, macOS, Windows x64, Windows 11 ARM64, and Windows 7 SP1 KVM. The default `scripts/ci/run-tests.py` sweep excludes `unprivileged` so it always runs under a non-privileged identity.
+
 ## License
 
 Apache-2.0. See [LICENSE](LICENSE) and [NOTICE](NOTICE).
