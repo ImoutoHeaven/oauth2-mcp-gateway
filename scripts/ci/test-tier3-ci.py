@@ -79,6 +79,12 @@ class Tier3GatewayTests(unittest.TestCase):
             runner = [sys.executable, str(CI / "run-tests.py"), "--prebuilt", str(manifest), "--log-dir", tmp]
             result = subprocess.run(runner, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
             self.assertEqual(result.returncode, 0, result.stdout)
+            for excluded in (["oauth2_mcp_gateway"], sorted(TESTS.TEST_TARGETS - {"unprivileged"})):
+                with self.subTest(excluded=excluded):
+                    args = [arg for name in excluded for arg in ("--exclude-test", name)]
+                    result = subprocess.run(runner + args, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+                    self.assertNotEqual(result.returncode, 0, result.stdout)
+                    self.assertIn(b"unit and integration", result.stdout)
             next(root.glob("full_e2e-*")).write_text("#!/bin/sh\nexit 0\n")
             self.assertNotEqual(subprocess.run(runner, stdout=subprocess.PIPE).returncode, 0)
             self.assertEqual(subprocess.run(runner + ["--exclude-test", "full_e2e"], stdout=subprocess.PIPE).returncode, 0)

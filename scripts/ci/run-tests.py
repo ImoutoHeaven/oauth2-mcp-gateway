@@ -286,6 +286,11 @@ def main():
             if target_stem(path) not in excluded
             and (not options.only or any(stem_of(path).startswith(stem) for stem in options.only))
         ]
+        if options.prebuilt:
+            kinds = {kind for path in chosen for kind in every[path]}
+            if "test" not in kinds or kinds.isdisjoint({"lib", "bin"}):
+                say("FAIL: prebuilt exclusions must retain unit and integration tests", handle)
+                sys.exit(1)
         run_doctests = (not options.prebuilt) and (
             not options.only or any("doctest".startswith(stem) for stem in options.only)
         )
