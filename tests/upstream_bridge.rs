@@ -6119,7 +6119,7 @@ if len(sys.argv) > 1 and sys.argv[1] == "--probe":
 
 acquire_spin_lock()
 try:
-    own_name = f"{os.getpid()}_{time.time_ns()}.lock"
+    own_name = f"{os.getpid()}_{int(time.time() * 1000000000)}.lock"
     own_path = os.path.join(active_dir, own_name)
     _HELD_LOCK_FILE = open(own_path, "w+b")
     _HELD_LOCK_FILE.write(b"1")

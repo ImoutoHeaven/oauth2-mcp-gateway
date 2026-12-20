@@ -525,6 +525,24 @@ jobs:
                       if p.is_file():
                           copy_rel(p)
 
+          ucrt_candidates = sorted(
+              Path(r"C:\Program Files (x86)\Windows Kits\10\Redist").glob("*/ucrt/DLLs/x64"),
+              reverse=True,
+          )
+          unversioned = Path(r"C:\Program Files (x86)\Windows Kits\10\Redist\ucrt\DLLs\x64")
+          if unversioned.is_dir():
+              ucrt_candidates.append(unversioned)
+          ucrt_src = next((d for d in ucrt_candidates if (d / "ucrtbase.dll").is_file()), None)
+          if ucrt_src is None:
+              raise SystemExit(f"could not locate app-local x64 UCRT DLLs under Windows Kits Redist; checked {ucrt_candidates}")
+          ucrt_dst = out / "ucrt"
+          ucrt_dst.mkdir(parents=True, exist_ok=True)
+          ucrt_count = 0
+          for dll in sorted(ucrt_src.glob("*.dll")):
+              shutil.copy2(dll, ucrt_dst / dll.name)
+              ucrt_count += 1
+          print(f"bundled {ucrt_count} x64 UCRT DLLs from {ucrt_src}")
+
           manifest = {"workspace": os.environ["GITHUB_WORKSPACE"], "executables": executables}
           (out / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
           '@ | python -

@@ -66,21 +66,26 @@ def wait_ssh_banner(proc, timeout=120):
 def ensure_py38_bundle(suite_dir=SUITE):
     """Download and verify Python 3.8.10 embed zip for Win7 SP1 fixtures."""
     py_dir = Path(suite_dir) / "py38"
-    if (py_dir / "python.exe").is_file():
-        return py_dir
-    with tempfile.TemporaryDirectory() as tmp:
-        zip_path = Path(tmp) / "python-3.8.10-embed-amd64.zip"
-        urllib.request.urlretrieve(PY38_URL, zip_path)
-        actual = hashlib.sha256(zip_path.read_bytes()).hexdigest()
-        if actual != PY38_SHA256:
-            raise SystemExit(
-                f"FAIL: python-3.8.10-embed-amd64.zip SHA-256 mismatch: expected {PY38_SHA256}, got {actual}"
-            )
-        if py_dir.exists():
-            shutil.rmtree(py_dir)
-        py_dir.mkdir(parents=True, exist_ok=True)
-        with zipfile.ZipFile(zip_path) as zf:
-            zf.extractall(py_dir)
+    if not (py_dir / "python.exe").is_file():
+        with tempfile.TemporaryDirectory() as tmp:
+            zip_path = Path(tmp) / "python-3.8.10-embed-amd64.zip"
+            urllib.request.urlretrieve(PY38_URL, zip_path)
+            actual = hashlib.sha256(zip_path.read_bytes()).hexdigest()
+            if actual != PY38_SHA256:
+                raise SystemExit(
+                    f"FAIL: python-3.8.10-embed-amd64.zip SHA-256 mismatch: expected {PY38_SHA256}, got {actual}"
+                )
+            if py_dir.exists():
+                shutil.rmtree(py_dir)
+            py_dir.mkdir(parents=True, exist_ok=True)
+            with zipfile.ZipFile(zip_path) as zf:
+                zf.extractall(py_dir)
+    ucrt_dir = Path(suite_dir) / "ucrt"
+    if ucrt_dir.is_dir():
+        for dll in sorted(ucrt_dir.glob("*.dll")):
+            dst = py_dir / dll.name
+            if not dst.is_file():
+                shutil.copy2(dll, dst)
     return py_dir
 
 
