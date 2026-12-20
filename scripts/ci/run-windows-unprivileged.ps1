@@ -89,6 +89,7 @@ $stage = "C:\gwu-$hex"
 $policyDir = Join-Path $env:TEMP "gwu-pol-$hex"
 
 $userCreated = $false
+$userSid = ''
 $taskCreated = $false
 $policyModified = $false
 $stageCreated = $false
@@ -106,17 +107,54 @@ $exitFile = Join-Path $runLogs 'run.exit'
 $exitTmp = Join-Path $runLogs 'run.exit.tmp'
 $cmdPath = Join-Path $stage 'run.cmd'
 
-$seenLines = 0
-function Stream-Output {
-    if (Test-Path -LiteralPath $outLog) {
-        $lines = @(Get-Content -LiteralPath $outLog -ErrorAction SilentlyContinue)
-        if ($lines.Count -gt $script:seenLines) {
-            for ($i = $script:seenLines; $i -lt $lines.Count; $i++) {
-                Write-Output $lines[$i]
-            }
-            $script:seenLines = $lines.Count
-        }
+function Assert-Fixture([string]$dir, [string]$file, [string]$content) {
+    $entries = [System.IO.Directory]::GetFileSystemEntries($dir)
+    if ($file -eq '') {
+        if ($entries.Length -ne 0) { throw "FAIL: files left in $dir" }
+        return
     }
+    if (($entries.Length -ne 1) -or ($entries[0] -cne $file)) {
+        throw "FAIL: unexpected contents in $dir"
+    }
+    $bytes = [System.IO.File]::ReadAllBytes($file)
+    if ([Convert]::ToBase64String($bytes) -cne [Convert]::ToBase64String($utf8NoBom.GetBytes($content))) {
+        throw "FAIL: changed sentinel $file"
+    }
+}
+
+function Get-LocalRecords([string]$class, [string]$filter) {
+    if ($PSVersionTable.PSVersion.Major -lt 3) {
+        Get-WmiObject -Class $class -Filter $filter -ErrorAction Stop
+    } else {
+        Get-CimInstance -ClassName $class -Filter $filter -ErrorAction Stop
+    }
+}
+
+function Remove-TestProfile([string]$sid) {
+    $key = "HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\ProfileList\$sid"
+    $path = ''
+    for ($attempt = 0; $attempt -lt 20; $attempt++) {
+        $rows = @(Get-LocalRecords 'Win32_UserProfile' "SID='$sid'")
+        if ($rows.Count -eq 0) {
+            if ((-not (Test-Path -LiteralPath $key)) -and (($path -eq '') -or (-not (Test-Path -LiteralPath $path)))) {
+                return
+            }
+        } elseif (($rows.Count -eq 1) -and ($rows[0].SID -eq $sid) -and (-not $rows[0].Special)) {
+            $item = $rows[0]
+            $path = $item.LocalPath
+            if (-not $item.Loaded) {
+                if ($PSVersionTable.PSVersion.Major -lt 3) {
+                    $item.Delete()
+                } else {
+                    Remove-CimInstance -InputObject $item -ErrorAction Stop
+                }
+            }
+        } else {
+            throw "FAIL: unexpected profile for $sid"
+        }
+        Start-Sleep -Seconds 1
+    }
+    throw "FAIL: temporary profile for $sid still exists"
 }
 
 $exitCode = 0
@@ -139,7 +177,7 @@ try {
     Invoke-Checked 'net.exe' @('user', $userName, $password, '/add', '/y') 'net user /add'
     $userCreated = $true
 
-    $ntAccount = New-Object System.Security.Principal.NTAccount($userName)
+    $ntAccount = New-Object System.Security.Principal.NTAccount("$env:COMPUTERNAME\$userName")
     $userSid = $ntAccount.Translate([System.Security.Principal.SecurityIdentifier]).Value
 
     $adminsOut = @(& net.exe localgroup Administrators)
@@ -210,6 +248,18 @@ try {
     Invoke-Checked 'icacls.exe' @($roFile, '/inheritance:r', '/grant:r', '*S-1-5-18:F', '*S-1-5-32-544:F', "*$($userSid):R") 'icacls ro-dir/sentinel.json'
     Invoke-Checked 'icacls.exe' @($stickyDir, '/inheritance:r', '/grant:r', '*S-1-5-18:(OI)(CI)F', '*S-1-5-32-544:(OI)(CI)F', "*$($userSid):(OI)(CI)RX", '/deny', "*$($userSid):(OI)(CI)W") 'icacls sticky-dir'
 
+    $symlinkDir = Join-Path $workDir 'sym-test'
+    $symlinkReal = Join-Path $symlinkDir 'sentinel.json'
+    $symlinkLink = Join-Path $symlinkDir 'state.json'
+    New-Item -ItemType Directory -Path $symlinkDir | Out-Null
+    [System.IO.File]::WriteAllText($symlinkReal, '{"version":1,"clients":[],"grants":[]}', $utf8NoBom)
+    Invoke-Checked 'icacls.exe' @($symlinkDir, '/inheritance:r', '/grant:r', '*S-1-5-18:(OI)(CI)F', '*S-1-5-32-544:(OI)(CI)F', "*$($userSid):(OI)(CI)F") 'icacls symlink'
+    Invoke-Checked 'icacls.exe' @($symlinkReal, '/inheritance:r', '/grant:r', '*S-1-5-18:F', '*S-1-5-32-544:F', "*$($userSid):F") 'icacls symlink sentinel.json'
+    foreach ($target in @($symlinkDir, $symlinkReal)) {
+        Invoke-Checked 'icacls.exe' @($target, '/setowner', "*$userSid") "icacls owner $target"
+    }
+    Invoke-Checked 'cmd.exe' @('/d', '/c', "mklink `"$symlinkLink`" `"$symlinkReal`"") 'mklink symlink fixture'
+
     $sysRoot = $env:SystemRoot
     if (-not $sysRoot) {
         $sysRoot = 'C:\Windows'
@@ -251,6 +301,7 @@ try {
         "set `"PATH=$runPath`"",
         "set `"${EnvPrefix}_UNPRIV_BIN=$stagedBin`"",
         "set `"${EnvPrefix}_UNPRIV_USER=$userName`"",
+        "set `"${EnvPrefix}_UNPRIV_SID=$userSid`"",
         "set `"${EnvPrefix}_UNPRIV_WORK_DIR=$workDir`"",
         "set `"${EnvPrefix}_UNPRIV_FOREIGN_DIR=$foreignDir`"",
         "set `"${EnvPrefix}_UNPRIV_FOREIGN_FILE=$foreignFile`"",
@@ -258,7 +309,7 @@ try {
         "set `"${EnvPrefix}_UNPRIV_STICKY_DIR=$stickyDir`"",
         $pyEnvLine,
         "cd /d `"$workDir`"",
-        "`"$stagedTestBin`" --test-threads=1 --nocapture > `"$outLog`" 2>&1",
+        "`"$stagedTestBin`" --test-threads=1 > `"$outLog`" 2>&1",
         'set "rc=%ERRORLEVEL%"',
         ">`"$exitTmp`" echo %rc%",
         "move /Y `"$exitTmp`" `"$exitFile`" >nul"
@@ -271,7 +322,6 @@ try {
     Invoke-Checked 'schtasks.exe' @('/run', '/tn', $taskName) 'schtasks /run'
 
     for ($waited = 0; ($waited -lt 300) -and (-not (Test-Path -LiteralPath $exitFile)); $waited += 2) {
-        Stream-Output
         Start-Sleep -Seconds 2
     }
     $timedOut = -not (Test-Path -LiteralPath $exitFile)
@@ -281,11 +331,18 @@ try {
             & taskkill.exe /F /T /FI $userFilter /IM unpriv-test.exe 2>&1 | Out-Null
         }
     }
-    Stream-Output
+    if (Test-Path -LiteralPath $outLog) {
+        $allLines = @([System.IO.File]::ReadAllLines($outLog))
+        $allLines | Write-Output
+    }
 
     if ($logAbs -ne '' -and (Test-Path -LiteralPath $outLog)) {
         Copy-Item -LiteralPath $outLog -Destination $logAbs -Force
     }
+
+    Assert-Fixture $foreignDir $foreignFile ('{"foreign":"sentinel"}' + "`n")
+    Assert-Fixture $roDir $roFile ('{"ro":"sentinel"}' + "`n")
+    Assert-Fixture $stickyDir '' ''
 
     if ($timedOut) {
         throw "FAIL: unprivileged scheduled task did not finish within 300s"
@@ -300,22 +357,21 @@ try {
         throw "FAIL: unprivileged Windows run exited with code $rc"
     }
 
-    $allLines = @(Get-Content -LiteralPath $outLog -ErrorAction SilentlyContinue)
-    $passedCount = -1
-    $sawFailed = $false
+    $summaries = 0
+    $passedCount = 0
+    $contractCount = 0
     foreach ($line in $allLines) {
-        if ($line -match '^test result: FAILED\.') {
-            $sawFailed = $true
+        if (($line -cmatch '^test result: FAILED\.') -or ($line -cmatch 'panicked at')) {
+            throw "FAIL: unprivileged Windows test output reported failure: $line"
         }
-        if ($line -match '^test result: ok\. ([0-9]+) passed; 0 failed; 0 ignored;') {
+        if ($line -cmatch '^test result:') { $summaries++ }
+        if ($line -cmatch '^test result: ok\. ([1-9][0-9]*) passed; 0 failed; 0 ignored;') {
             $passedCount = [int]$Matches[1]
         }
+        if ($line -cmatch '^test unprivileged_.+ \.\.\. ok$') { $contractCount++ }
     }
-    if ($sawFailed) {
-        throw "FAIL: unprivileged Windows test output reported FAILED"
-    }
-    if ($passedCount -lt $MinPassed) {
-        throw "FAIL: expected at least $MinPassed passed unprivileged tests, got $passedCount"
+    if (($summaries -ne 1) -or ($passedCount -lt $MinPassed) -or ($contractCount -lt $MinPassed)) {
+        throw "FAIL: expected one clean summary with at least $MinPassed contract tests, got $contractCount"
     }
 } catch {
     Write-Output $_.Exception.Message
@@ -342,27 +398,32 @@ try {
         }
     }
     if ($stageCreated) {
-        Invoke-Cleanup { Remove-Item -LiteralPath $stage -Recurse -Force }
-        if (Test-Path -LiteralPath $stage) {
-            $cleanupFailed = $true
-            Write-Warning "FAIL: staging directory $stage still exists"
+        Invoke-Cleanup {
+            Remove-Item -LiteralPath $stage -Recurse -Force
+            if (Test-Path -LiteralPath $stage) { throw "FAIL: residual $stage" }
         }
     }
     if ($policyDirCreated) {
-        Invoke-Cleanup { Remove-Item -LiteralPath $policyDir -Recurse -Force }
-    }
-    if ($userCreated) {
         Invoke-Cleanup {
-            Invoke-Checked 'net.exe' @('user', $userName, '/delete') "delete $userName"
-            $ErrorActionPreference = 'SilentlyContinue'
-            & net.exe user $userName 2>&1 | Out-Null
-            if ($LASTEXITCODE -eq 0) {
-                $script:cleanupFailed = $true
-                Write-Warning "FAIL: user $userName still exists after delete"
-            }
-            $global:LASTEXITCODE = 0
+            Remove-Item -LiteralPath $policyDir -Recurse -Force
+            if (Test-Path -LiteralPath $policyDir) { throw "FAIL: residual $policyDir" }
         }
     }
+    if ($userCreated) {
+        $accountFilter = "LocalAccount=True AND Name='$userName'"
+        Invoke-Cleanup {
+            $accounts = @(Get-LocalRecords 'Win32_UserAccount' $accountFilter)
+            if (($accounts.Count -ne 1) -or (($userSid -ne '') -and ($accounts[0].SID -ne $userSid))) {
+                throw "FAIL: unexpected local account for $userName"
+            }
+            $sid = $accounts[0].SID
+            Invoke-Cleanup { Remove-TestProfile $sid }
+            Invoke-Checked 'net.exe' @('user', $userName, '/delete') "delete $userName"
+            $remaining = @(Get-LocalRecords 'Win32_UserAccount' "LocalAccount=True AND (Name='$userName' OR SID='$sid')")
+            if ($remaining.Count -ne 0) { throw "FAIL: temporary account $userName still exists" }
+        }
+    }
+    $global:LASTEXITCODE = 0
 }
 if ($cleanupFailed) {
     Write-Output "FAIL: unprivileged Windows cleanup failed for $userName"

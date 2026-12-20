@@ -1071,6 +1071,16 @@ mod tests {
         let ac = http_up.auth_context.as_ref().unwrap();
         assert_eq!(ac.check_listen, "127.0.0.1:8083".parse().unwrap());
 
+        let mut ephemeral = valid_json.clone();
+        ephemeral["listen"] = serde_json::json!("127.0.0.1:0");
+        ephemeral["upstream"]["auth_context"]["check_listen"] = serde_json::json!("127.0.0.1:0");
+        let cfg = GatewayConfig::from_json_str(&ephemeral.to_string(), Path::new("/tmp")).unwrap();
+        let UpstreamSettings::Http(http) = cfg.upstream else {
+            panic!("expected http upstream");
+        };
+        assert_eq!(cfg.listen.port(), 0);
+        assert_eq!(http.auth_context.unwrap().check_listen.port(), 0);
+
         for bad_listen in [
             "0.0.0.0:8083",
             "[::]:8083",

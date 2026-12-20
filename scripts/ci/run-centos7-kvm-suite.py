@@ -139,6 +139,12 @@ def wait_ssh_ready(proc, port, key_path, timeout=120):
 
 def validate_guest_env(probe):
     errors = []
+    release = probe.get("release", "").strip()
+    if not release.startswith("CentOS Linux release 7.9."):
+        errors.append(f"expected CentOS Linux 7.9, got {release!r}")
+    glibc = probe.get("glibc", "").strip()
+    if glibc != "glibc 2.17":
+        errors.append(f"expected glibc 2.17, got {glibc!r}")
     kernel = probe.get("kernel", "").strip()
     if not kernel.startswith("3.10.0-"):
         errors.append(f"expected kernel 3.10.0-*, got {kernel!r}")
@@ -157,6 +163,10 @@ def assert_guest_env(port, key_path):
     script = "\n".join([
         "set -u",
         'export PATH="$PATH:/usr/sbin:/sbin"',
+        "printf '===RELEASE===\\n'",
+        "cat /etc/centos-release",
+        "printf '===GLIBC===\\n'",
+        "getconf GNU_LIBC_VERSION",
         "printf '===KERNEL===\\n'",
         "uname -r",
         "printf '===SELINUX===\\n'",
@@ -164,7 +174,7 @@ def assert_guest_env(port, key_path):
         "printf '===DF===\\n'",
         "df -T /",
         "printf '===CA===\\n'",
-        "test -f /etc/pki/tls/certs/ca-bundle.crt && echo ok || echo missing",
+        "test -s /etc/pki/tls/certs/ca-bundle.crt && echo ok || echo missing",
     ])
     res = subprocess.run(
         ssh_cmd(port, key_path, "bash -s", extra_opts=("-o", "ConnectTimeout=5")),
@@ -186,6 +196,7 @@ def assert_guest_env(port, key_path):
         elif current is not None:
             sections[current].append(line)
     probe = {k: "\n".join(v) for k, v in sections.items()}
+    print("CentOS guest environment:", probe, flush=True)
     errors = validate_guest_env(probe)
     if errors:
         msg = "FAIL: guest environment check failed: " + "; ".join(errors)
@@ -233,6 +244,24 @@ def slim_archive_members(root, manifest_path, binary_path):
     for exe in executables:
         members.add(_rel(Path(exe)))
     return sorted(members)
+
+
+def check_guest_tls(port, key_path, ws_q):
+    with MANIFEST.open(encoding="utf-8") as handle:
+        executables = _load_artifact_executables()(handle)
+    [lib] = [path for path, kinds in executables.items() if "lib" in kinds]
+    runner = runpy.run_path(str(Path(__file__).resolve().with_name("run-tests.py")))
+    for source in ("system", "SSL_CERT_FILE"):
+        override = "SSL_CERT_FILE=/etc/pki/tls/certs/ca-bundle.crt " if source == "SSL_CERT_FILE" else ""
+        cmd = (
+            f"cd {ws_q} && unset SSL_CERT_DIR SSL_CERT_FILE && {override}{shlex.quote(lib)} "
+            "--exact upstream_http::tests::https_upstream_loads_native_roots"
+        )
+        result = subprocess.run(ssh_cmd(port, key_path, cmd), timeout=90,
+                                stdout=subprocess.PIPE, stderr=subprocess.STDOUT, universal_newlines=True)
+        print(f"CentOS TLS roots ({source}):\n{result.stdout}", flush=True)
+        if result.returncode or not runner["valid_test_log"](result.stdout):
+            raise SystemExit(f"FAIL: CentOS HTTPS client initialization ({source})")
 
 
 def cargo_version(cargo_toml=Path("Cargo.toml")):
@@ -499,6 +528,7 @@ def run_suite():
                             extractor.wait(timeout=5)
                     raise
 
+                check_guest_tls(port, key_path, ws_q)
                 test_cmd = (
                     f"cd {ws_q} && "
                     f"umask 077 && "
@@ -513,7 +543,7 @@ def run_suite():
                     raise SystemExit(f"FAIL: CentOS 7 KVM test suite exited {test_res.returncode}")
 
                 smoke_cmd = (
-                    f"cd {ws_q} && "
+                    f"set -o pipefail && cd {ws_q} && "
                     f"{shlex.quote(BINARY.as_posix())} --version | grep -Fq {shlex.quote(version)} && "
                     f"printf 'smoke-password\\n' | {shlex.quote(BINARY.as_posix())} hash-password | grep -q '^pbkdf2-sha256\\$'"
                 )

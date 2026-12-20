@@ -18,6 +18,34 @@ import time
 
 LOG_NAME = "ci-test.log"
 DEFAULT_EXCLUDED_TESTS = ["unprivileged"]
+TEST_TARGETS = {
+    "full_e2e", "mcp_events_http", "mcp_events_lifecycle", "mcp_events_protocol",
+    "oauth_compliance", "unprivileged", "upstream_bridge",
+}
+REQUIRED_TARGETS = {("lib", "oauth2_mcp_gateway"), ("bin", "oauth2_mcp_gateway")}
+REQUIRED_TARGETS.update(("test", name) for name in TEST_TARGETS)
+
+
+def target_stem(path):
+    return re.sub(r"-[0-9a-f]+$", "", stem_of(path))
+
+
+def require_full_suite(executables):
+    if any(len(kinds) != 1 for kinds in executables.values()):
+        raise SystemExit("FAIL: each test executable must have exactly one Cargo target kind")
+    targets = [(kinds[0], target_stem(path)) for path, kinds in executables.items()]
+    if len(targets) != len(REQUIRED_TARGETS) or set(targets) != REQUIRED_TARGETS:
+        raise SystemExit(f"FAIL: expected {sorted(REQUIRED_TARGETS)}, got {sorted(targets)}")
+
+
+def valid_test_log(content, minimum=1):
+    if "panicked at" in content or "test result: FAILED" in content:
+        return False
+    summaries = [line for line in content.splitlines() if line.startswith("test result:")]
+    if len(summaries) != 1:
+        return False
+    match = re.match(r"^test result: ok\. ([1-9][0-9]*) passed; 0 failed; 0 ignored;", summaries[0])
+    return bool(match and int(match.group(1)) >= minimum)
 
 
 def say(line, handle):
@@ -30,18 +58,24 @@ def artifact_executables(lines):
     """Return {executable_path: target_kind_list} from Cargo JSONL compiler-artifact lines."""
     executables = {}
     complete = False
-    for line in lines:
+    for number, line in enumerate(lines, 1):
         try:
             message = json.loads(line)
-        except json.JSONDecodeError:
-            continue
-        if message.get("reason") == "build-finished":
-            complete = bool(message.get("success"))
+        except json.JSONDecodeError as err:
+            raise SystemExit(f"FAIL: invalid Cargo JSON at line {number}: {err}")
+        if complete or not isinstance(message, dict) or not message.get("reason"):
+            raise SystemExit(f"FAIL: unexpected Cargo record at line {number}")
+        if message["reason"] == "build-finished":
+            if message.get("success") is not True:
+                raise SystemExit("FAIL: unsuccessful Cargo build")
+            complete = True
         if (
             message.get("reason") == "compiler-artifact"
             and (message.get("profile") or {}).get("test") is True
             and message.get("executable")
         ):
+            if message["executable"] in executables:
+                raise SystemExit(f"FAIL: duplicate Cargo executable at line {number}")
             executables[message["executable"]] = (message.get("target") or {}).get("kind") or []
     if not complete:
         raise SystemExit("FAIL: missing successful Cargo build-finished message")
@@ -54,7 +88,7 @@ def find_test_executable(jsonl_path, stem):
     """Return the single test executable matching `stem` from a Cargo JSONL log."""
     with open(jsonl_path, encoding="utf-8") as manifest:
         every = artifact_executables(manifest)
-    matches = [path for path in every if stem_of(path).partition("-")[0] == stem]
+    matches = [path for path in every if target_stem(path) == stem]
     if len(matches) != 1:
         raise SystemExit(
             f"FAIL: expected exactly 1 test executable for stem {stem!r} in {jsonl_path}, "
@@ -83,7 +117,7 @@ def test_executables(handle, features=None, target=None, save_artifacts=None):
     if save_artifacts:
         with open(save_artifacts, "wb") as artifact_file:
             artifact_file.write(build.stdout)
-    return artifact_executables(build.stdout.decode("utf-8", errors="replace").splitlines())
+    return artifact_executables(build.stdout.decode("utf-8").splitlines())
 
 
 def kill_process_tree(process):
@@ -216,11 +250,7 @@ def main():
     if options.save_artifacts and options.prebuilt:
         parser.error("--save-artifacts cannot be used with --prebuilt")
 
-    excluded = (
-        list(DEFAULT_EXCLUDED_TESTS)
-        if options.exclude_test is None
-        else options.exclude_test
-    )
+    excluded = DEFAULT_EXCLUDED_TESTS + (options.exclude_test or [])
 
     for item in options.env:
         if "=" not in item:
@@ -248,31 +278,22 @@ def main():
                 save_artifacts=options.save_artifacts,
             )
 
-        def is_excluded(path):
-            stem = stem_of(path).partition("-")[0]
-            return any(stem == ex for ex in excluded)
+        if not options.only and not test_args:
+            require_full_suite(every)
 
         chosen = [
-            path
-            for path in every
-            if (
-                not options.only
-                and not is_excluded(path)
-            )
-            or (
-                options.only
-                and any(stem_of(path).startswith(stem) for stem in options.only)
-            )
+            path for path in every
+            if target_stem(path) not in excluded
+            and (not options.only or any(stem_of(path).startswith(stem) for stem in options.only))
         ]
         run_doctests = (not options.prebuilt) and (
             not options.only or any("doctest".startswith(stem) for stem in options.only)
         )
-        if options.only and not chosen and not run_doctests:
-            say(f"FAIL: no test target matched {', '.join(options.only)}", handle)
+        if not chosen and not run_doctests:
+            say("FAIL: no test target selected", handle)
             sys.exit(1)
 
         log_paths = []
-        passed_kinds = set()
         failures = []
 
         for path in chosen:
@@ -285,9 +306,13 @@ def main():
                 failures.append(f"{os.path.basename(path)} exit {status}")
             else:
                 with open(log_path, errors="replace") as log:
-                    for line in log:
-                        if re.match(r"^test result: ok\. [1-9][0-9]* passed;", line):
-                            passed_kinds.update(every[path])
+                    content = log.read()
+                    # Direct libtest options include filters, --list and alternate formats.
+                    if test_args:
+                        if "panicked at" in content or "test result: FAILED" in content:
+                            failures.append(f"{os.path.basename(path)} reported failure")
+                    elif not valid_test_log(content):
+                        failures.append(f"{os.path.basename(path)} missing a single clean test summary or panicked")
 
         if run_doctests:
             doc_log = os.path.join(options.log_dir, "ci-doctest.log")
@@ -304,11 +329,6 @@ def main():
                 failures.append(f"doctests timed out after {options.timeout}s")
             elif status != 0:
                 failures.append(f"doctests exit {status}")
-
-        if options.prebuilt and not {"lib", "test"} <= passed_kinds and not {"bin", "test"} <= passed_kinds:
-            failures.append(
-                "prebuilt suite must pass nonzero unit (lib/bin) and integration (test) tests"
-            )
 
         ignored = collect_ignored(log_paths)
         say(f"ignored tests on {sys.platform}: {len(ignored)}", handle)

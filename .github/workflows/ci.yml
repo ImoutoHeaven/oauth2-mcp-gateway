@@ -135,14 +135,18 @@ jobs:
               chown -R nobody "$log_dir" "$CARGO_TARGET_DIR"
               chmod -R o+rX /workspace /usr/local/rustup /usr/local/cargo
               status=0
-              su-exec nobody env \
+              run_as_nobody() {
+                su-exec nobody env \
                 PATH="/usr/local/cargo/bin:$PATH" \
                 RUSTUP_HOME=/usr/local/rustup \
                 CARGO_HOME="$cargo_home_nobody" \
                 CARGO_TARGET_DIR=/tmp/oauth2-mcp-gateway-target \
                 CI_LOG_DIR="$log_dir" \
                 HOME="$log_dir" \
-                python3 scripts/ci/run-tests.py --prebuilt /tmp/ci-artifacts.json --timeout 600 || status=$?
+                "$@"
+              }
+              run_as_nobody python3 scripts/ci/run-tests.py --prebuilt /tmp/ci-artifacts.json --timeout 600 || status=$?
+              run_as_nobody cargo test --locked --doc || status=$?
               if [ "$status" -eq 0 ]; then
                 test_bin="$(python3 scripts/ci/run-tests.py --prebuilt /tmp/ci-artifacts.json --find-test unprivileged)"
                 bash scripts/ci/run-unix-unprivileged.sh \
@@ -365,14 +369,15 @@ jobs:
             -v "$GITHUB_WORKSPACE:$GITHUB_WORKSPACE" -w "$GITHUB_WORKSPACE" \
             -e GATEWAY_SMOKE_VERSION="$version" \
             alpine:3.23 sh -ec '
+              set -o pipefail
               apk add --no-cache bash python3 su-exec ca-certificates
               python3 - <<'\''PY'\''
-          import re
           import runpy
           import subprocess
           import sys
 
-          artifact_executables = runpy.run_path("scripts/ci/run-tests.py")["artifact_executables"]
+          runner = runpy.run_path("scripts/ci/run-tests.py")
+          artifact_executables = runner["artifact_executables"]
           with open("ci-legacy-linux-artifacts.json", encoding="utf-8") as fh:
               found = artifact_executables(fh)
           libs = [exe for exe, kind in found.items() if "lib" in kind]
@@ -383,8 +388,7 @@ jobs:
           sys.stdout.write(proc.stdout)
           if proc.returncode != 0:
               raise SystemExit(proc.returncode)
-          match = re.search(r"test result: ok\. (\d+) passed;", proc.stdout)
-          if not match or int(match.group(1)) <= 0:
+          if not runner["valid_test_log"](proc.stdout):
               raise SystemExit("expected > 0 passed store tests under seccomp-linux-3.10")
           PY
               adduser -D smoke
@@ -504,9 +508,10 @@ jobs:
               shutil.copy2(src, dst)
               return rel.as_posix()
 
-          artifact_executables = runpy.run_path(str(ws / "scripts/ci/run-tests.py"))["artifact_executables"]
+          runner = runpy.run_path(str(ws / "scripts/ci/run-tests.py"))
           with open(ws / "ci-legacy-windows-artifacts.json", encoding="utf-8") as fh:
-              found = artifact_executables(fh)
+              found = runner["artifact_executables"](fh)
+          runner["require_full_suite"](found)
           executables = []
           for exe, kind in found.items():
               chk = subprocess.run([sys.executable, str(ws / "scripts/ci/check-win7-imports.py"), exe, cfg])

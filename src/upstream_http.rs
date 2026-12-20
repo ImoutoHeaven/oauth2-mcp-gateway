@@ -2115,6 +2115,23 @@ fn load_android_root_store() -> Result<rustls::RootCertStore, String> {
 mod tests {
     use super::*;
 
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn https_upstream_loads_native_roots() {
+        let origin = url::Url::parse("https://example.com").unwrap();
+        let upstream = HttpUpstream::new(HttpUpstreamSettings {
+            url: origin.join("mcp").unwrap(),
+            origin_base: origin,
+            public_is_https: true,
+            bearer_tokens: Vec::new(),
+            passthrough_prefixes: Vec::new(),
+            request_timeout_secs: 30,
+            auth_context: None,
+        })
+        .expect("initialize HTTPS upstream with local CA roots");
+        assert!(matches!(upstream.client, HttpClient::Tls(_)));
+    }
+
     #[tokio::test]
     async fn sse_priming_preserves_bom_prefixed_first_events_across_chunks() {
         for eol in ["\n", "\r\n", "\r"] {

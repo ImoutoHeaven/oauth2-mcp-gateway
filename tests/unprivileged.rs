@@ -10,7 +10,7 @@ use http::{HeaderMap, Method, Request, Response, StatusCode, header};
 use http_body_util::BodyExt;
 use oauth2_mcp_gateway::config::GatewayConfig;
 use oauth2_mcp_gateway::crypto::{PasswordVerifier, sha256_b64};
-use oauth2_mcp_gateway::store::StateStore;
+use oauth2_mcp_gateway::store::{PersistedState, StateStore};
 use oauth2_mcp_gateway::types::{ReplyBody, bytes_body, empty_body};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
@@ -111,6 +111,9 @@ fn assert_current_identity(expected_user: &str) {
     let euid = unsafe { libc::geteuid() };
     let uid = unsafe { libc::getuid() };
     let egid = unsafe { libc::getegid() };
+    let expected_uid: libc::uid_t = required_env("GATEWAY_UNPRIV_UID").parse().unwrap();
+    assert_eq!(uid, expected_uid);
+    assert_eq!(euid, expected_uid);
     assert_ne!(euid, 0, "effective UID must not be root");
     assert_ne!(uid, 0, "real UID must not be root");
     assert_ne!(egid, 0, "effective GID must not be root group");
@@ -123,8 +126,8 @@ fn assert_current_identity(expected_user: &str) {
     use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, LocalFree};
     use windows_sys::Win32::Security::Authorization::ConvertSidToStringSidW;
     use windows_sys::Win32::Security::{
-        CheckTokenMembership, CreateWellKnownSid, GetTokenInformation, TOKEN_ELEVATION,
-        TOKEN_QUERY, TOKEN_USER, TokenElevation, TokenUser, WinBuiltinAdministratorsSid,
+        GetTokenInformation, IsWellKnownSid, TOKEN_ELEVATION, TOKEN_GROUPS, TOKEN_QUERY,
+        TOKEN_USER, TokenElevation, TokenGroups, TokenUser, WinBuiltinAdministratorsSid,
     };
     use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 
@@ -152,7 +155,7 @@ fn assert_current_identity(expected_user: &str) {
 
         let mut user_len = 0u32;
         GetTokenInformation(token, TokenUser, std::ptr::null_mut(), 0, &mut user_len);
-        let mut buf = vec![0u8; user_len as usize];
+        let mut buf = vec![0usize; (user_len as usize).div_ceil(std::mem::size_of::<usize>())];
         let ok = GetTokenInformation(
             token,
             TokenUser,
@@ -176,30 +179,31 @@ fn assert_current_identity(expected_user: &str) {
         LocalFree(sid_str_ptr.cast());
         assert_ne!(sid_str, "S-1-5-18", "must not run as LOCAL SYSTEM");
 
-        let mut admin_sid = [0u8; 68];
-        let mut admin_sid_len = admin_sid.len() as u32;
+        assert_eq!(sid_str, required_env("GATEWAY_UNPRIV_SID"));
+
+        // TokenGroups includes deny-only entries on filtered administrator tokens.
+        let mut size = 0;
+        GetTokenInformation(token, TokenGroups, std::ptr::null_mut(), 0, &mut size);
+        let mut groups = vec![0usize; (size as usize).div_ceil(std::mem::size_of::<usize>())];
         assert_ne!(
-            CreateWellKnownSid(
-                WinBuiltinAdministratorsSid,
-                std::ptr::null_mut(),
-                admin_sid.as_mut_ptr().cast(),
-                &mut admin_sid_len,
+            GetTokenInformation(
+                token,
+                TokenGroups,
+                groups.as_mut_ptr().cast(),
+                size,
+                &mut ret_len
             ),
-            0,
-            "CreateWellKnownSid failed"
+            0
         );
-        let mut is_admin = 0i32;
-        assert_ne!(
-            CheckTokenMembership(
-                std::ptr::null_mut(),
-                admin_sid.as_mut_ptr().cast(),
-                &mut is_admin
-            ),
-            0,
-            "CheckTokenMembership failed"
+        let info = groups.as_ptr().cast::<TOKEN_GROUPS>();
+        let entries = std::slice::from_raw_parts(
+            (&raw const (*info).Groups).cast::<windows_sys::Win32::Security::SID_AND_ATTRIBUTES>(),
+            (*info).GroupCount as usize,
         );
-        assert_eq!(
-            is_admin, 0,
+        assert!(
+            !entries
+                .iter()
+                .any(|entry| IsWellKnownSid(entry.Sid, WinBuiltinAdministratorsSid) != 0),
             "must not be a member of BUILTIN\\Administrators"
         );
         CloseHandle(token);
@@ -311,8 +315,8 @@ for raw in sys.stdin:
                     "System32",
                     "whoami.exe",
                 )
-                out = subprocess.check_output([whoami], stderr=subprocess.STDOUT)
-                info = {"user": out.decode("utf-8", "replace").strip().split("\\")[-1]}
+                out = subprocess.check_output([whoami, "/user", "/fo", "csv", "/nh"], stderr=subprocess.STDOUT)
+                info = {"sid": out.decode("utf-8", "replace").strip().rsplit(",", 1)[-1].strip('"')}
             except Exception as exc:
                 info = {"user": "", "error": repr(exc)}
         else:
@@ -460,7 +464,23 @@ async fn run_oauth_lifecycle(
     (client_id, new_access, new_refresh)
 }
 
-async fn revoke_token(client: &TestClient, gw_addr: SocketAddr, client_id: &str, token: &str) {
+async fn revoke_token(
+    client: &TestClient,
+    gw_addr: SocketAddr,
+    client_id: &str,
+    token: &str,
+    state_path: &Path,
+) {
+    let count_grants = || {
+        let state: PersistedState =
+            serde_json::from_slice(&std::fs::read(state_path).unwrap()).unwrap();
+        state
+            .grants
+            .iter()
+            .filter(|grant| grant.client_id == client_id)
+            .count()
+    };
+    assert_eq!(count_grants(), 1);
     let revoke_form = form_encode(&[("client_id", client_id), ("token", token)]);
     let (rev_status, _, _) = send_http(
         client,
@@ -471,6 +491,7 @@ async fn revoke_token(client: &TestClient, gw_addr: SocketAddr, client_id: &str,
     )
     .await;
     assert_eq!(rev_status, StatusCode::OK);
+    assert_eq!(count_grants(), 0);
 }
 
 #[test]
@@ -571,7 +592,7 @@ async fn unprivileged_ordinary_lifecycle() {
     )
     .await;
     assert_eq!(mcp_st, StatusCode::OK);
-    revoke_token(&client, gw_addr, &client_id, &refresh).await;
+    revoke_token(&client, gw_addr, &client_id, &refresh, &http_state).await;
     gw_shutdown.cancel();
     gw_handle.await.unwrap().unwrap();
     up_cancel.cancel();
@@ -689,29 +710,35 @@ async fn unprivileged_ordinary_lifecycle() {
     }
     #[cfg(windows)]
     {
-        let child_user = child_id["user"].as_str().unwrap_or_default();
-        assert!(
-            child_user.eq_ignore_ascii_case(&expected_user),
-            "expected stdio child user {expected_user:?}, got {child_user:?}"
+        assert_eq!(
+            child_id["sid"],
+            required_env("GATEWAY_UNPRIV_SID"),
+            "{child_id}"
         );
     }
 
-    revoke_token(&client, stdio_addr, &stdio_client_id, &stdio_refresh).await;
+    revoke_token(
+        &client,
+        stdio_addr,
+        &stdio_client_id,
+        &stdio_refresh,
+        &stdio_state,
+    )
+    .await;
     stdio_shutdown.cancel();
     stdio_handle.await.unwrap().unwrap();
 }
 
 fn assert_no_tmp_residue(dir: &Path) {
-    if let Ok(entries) = std::fs::read_dir(dir) {
-        for entry in entries.flatten() {
-            let name = entry.file_name().to_string_lossy().into_owned();
-            assert!(
-                !name.contains(".state.json.tmp.") && !name.contains(".tmp."),
-                "unexpected temp file residue in {}: {}",
-                dir.display(),
-                name
-            );
-        }
+    for entry in std::fs::read_dir(dir).unwrap() {
+        let name = entry.unwrap().file_name();
+        let name = name.to_string_lossy();
+        assert!(
+            !name.contains(".tmp.") && !name.ends_with(".lock"),
+            "unexpected residue in {}: {}",
+            dir.display(),
+            name
+        );
     }
 }
 
@@ -758,23 +785,20 @@ fn unprivileged_permission_denied_and_no_residue() {
         std::fs::set_permissions(&sym_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
     }
     let sentinel = sym_dir.join("sentinel.json");
-    let sentinel_bytes = b"sentinel-do-not-overwrite\n";
-    std::fs::write(&sentinel, sentinel_bytes).unwrap();
+    let sentinel_bytes = serde_json::to_vec(&PersistedState::empty()).unwrap();
     let sym_state = sym_dir.join("state.json");
     #[cfg(unix)]
-    std::os::unix::fs::symlink(&sentinel, &sym_state).unwrap();
-    #[cfg(windows)]
-    let sym_created = std::os::windows::fs::symlink_file(&sentinel, &sym_state).is_ok();
-    #[cfg(unix)]
-    let sym_created = true;
-    if sym_created {
-        assert!(
-            StateStore::open(sym_state, 0).is_err(),
-            "must reject symlink state_path"
-        );
-        assert_eq!(std::fs::read(&sentinel).unwrap(), sentinel_bytes);
-        assert_no_tmp_residue(&sym_dir);
+    {
+        std::fs::write(&sentinel, &sentinel_bytes).unwrap();
+        std::os::unix::fs::symlink(&sentinel, &sym_state).unwrap();
     }
+    assert!(std::fs::symlink_metadata(&sym_state).unwrap().is_symlink());
+    assert_eq!(std::fs::read(&sym_state).unwrap(), sentinel_bytes);
+    StateStore::open(sentinel.clone(), 0).expect("normal state target must open");
+    let error = StateStore::open(sym_state, 0).expect_err("must reject a symbolic link");
+    assert!(error.contains("must not be a symbolic link"), "{error}");
+    assert_eq!(std::fs::read(&sentinel).unwrap(), sentinel_bytes);
+    assert_no_tmp_residue(&sym_dir);
 
     // 5. Multi-hardlink target inside owned dir
     let hl_dir = work_dir.join("hl-test");
@@ -786,11 +810,12 @@ fn unprivileged_permission_denied_and_no_residue() {
     }
     let hl_state = hl_dir.join("state.json");
     let hl_other = hl_dir.join("other-link.json");
-    std::fs::write(&hl_state, sentinel_bytes).unwrap();
+    std::fs::write(&hl_state, &sentinel_bytes).unwrap();
     std::fs::hard_link(&hl_state, &hl_other).unwrap();
+    let error = StateStore::open(hl_state.clone(), 0).expect_err("must reject multiple hard links");
     assert!(
-        StateStore::open(hl_state.clone(), 0).is_err(),
-        "must reject multi-hardlink state_path"
+        error.contains("must not have multiple hard links"),
+        "{error}"
     );
     assert_eq!(std::fs::read(&hl_state).unwrap(), sentinel_bytes);
     assert_eq!(std::fs::read(&hl_other).unwrap(), sentinel_bytes);

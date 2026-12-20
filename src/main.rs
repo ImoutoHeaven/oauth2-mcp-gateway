@@ -143,3 +143,21 @@ async fn wait_for_shutdown_signal() {
         let _ = tokio::signal::ctrl_c().await;
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn serve_and_check_accept_the_same_explicit_config_path() {
+        let path = "settings/gateway.json";
+        let serve = Cli::try_parse_from(["gateway", "serve", "--config", path]).unwrap();
+        let check = Cli::try_parse_from(["gateway", "check", "-c", path]).unwrap();
+        assert!(
+            matches!(serve.command, Commands::Serve { config } if config == std::path::Path::new(path))
+        );
+        assert!(
+            matches!(check.command, Commands::Check { config } if config == std::path::Path::new(path))
+        );
+    }
+}

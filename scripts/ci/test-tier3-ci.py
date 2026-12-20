@@ -11,6 +11,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 CI = Path(__file__).resolve().parent
 
@@ -22,45 +23,81 @@ def _load_module(name, filename):
     return module
 
 
+TESTS = _load_module("run_tests", "run-tests.py")
+OK = "test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out\n"
+
+
+def executables():
+    return {f"{name}-{i:04x}": [kind] for i, (kind, name) in enumerate(sorted(TESTS.REQUIRED_TARGETS))}
+
+
+def win_manifest():
+    return {
+        "workspace": r"D:\a\oauth2-mcp-gateway\oauth2-mcp-gateway",
+        "executables": [{"rel_path": f"target/debug/deps/{stem}.exe", "kind": kind}
+                        for stem, kind in executables().items()],
+    }
+
+
 class Tier3GatewayTests(unittest.TestCase):
-    def test_prebuilt_runs_and_excludes_unprivileged_by_default(self):
+    def test_suite_requires_every_target_and_complete_json(self):
+        self.assertEqual(TESTS.TEST_TARGETS, {p.stem for p in (CI.parents[1] / "tests").glob("*.rs")})
+        self.assertEqual(TESTS.target_stem("some-test-1234.exe"), "some-test")
+        for missing in executables():
+            suite = executables()
+            del suite[missing]
+            with self.assertRaises(SystemExit):
+                TESTS.require_full_suite(suite)
+        artifact = json.dumps({"reason": "compiler-artifact", "target": {"kind": ["test"]},
+                               "profile": {"test": True}, "executable": "some-test-1234"})
+        success = json.dumps({"reason": "build-finished", "success": True})
+        for records in ([artifact], [artifact, "{", success], [artifact, success, success]):
+            with self.assertRaises(SystemExit):
+                TESTS.artifact_executables(records)
+
+    def test_native_and_prebuilt_reject_incomplete_results(self):
+        for content in ("", OK * 2, OK.replace("1 passed", "0 passed"), OK + "panicked at",
+                        OK.replace("0 ignored", "1 ignored"), "test result: FAILED.\n" + OK):
+            self.assertFalse(TESTS.valid_test_log(content))
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            marker = root / "unpriv-ran"
-            unit = root / "oauth2_mcp_gateway-1111"
-            unit.write_text("#!/bin/sh\necho 'test result: ok. 1 passed; 0 failed;'\n")
-            unit.chmod(0o755)
-            integ = root / "full_e2e-2222"
-            integ.write_text("#!/bin/sh\necho 'test result: ok. 1 passed; 0 failed;'\n")
-            integ.chmod(0o755)
-            unpriv = root / "unprivileged-3333"
-            unpriv.write_text(f"#!/bin/sh\ntouch {marker}\necho 'test result: ok. 3 passed; 0 failed;'\n")
-            unpriv.chmod(0o755)
-
+            records = []
+            suite = {}
+            for stem, kinds in executables().items():
+                path = root / stem
+                suite[str(path)] = kinds
+                records.append(json.dumps({"reason": "compiler-artifact", "target": {"kind": kinds},
+                                           "profile": {"test": True}, "executable": str(path)}))
+                path.write_text("#!/bin/sh\necho '" + OK.strip() + "'\n")
+                path.chmod(0o755)
+            records.append(json.dumps({"reason": "build-finished", "success": True}))
             manifest = root / "artifacts.jsonl"
-            manifest.write_text("\n".join([
-                json.dumps({"reason": "compiler-artifact", "target": {"kind": ["lib"]},
-                            "profile": {"test": True}, "executable": str(unit)}),
-                json.dumps({"reason": "compiler-artifact", "target": {"kind": ["test"]},
-                            "profile": {"test": True}, "executable": str(integ)}),
-                json.dumps({"reason": "compiler-artifact", "target": {"kind": ["test"]},
-                            "profile": {"test": True}, "executable": str(unpriv)}),
-                json.dumps({"reason": "build-finished", "success": True}),
-            ]) + "\n", encoding="utf-8")
+            manifest.write_text("\n".join(records) + "\n")
+            unpriv = next(root.glob("unprivileged-*"))
+            self.assertEqual(TESTS.find_test_executable(manifest, "unprivileged"), str(unpriv))
+            unpriv.write_text("#!/bin/sh\nexit 1\n")
+            runner = [sys.executable, str(CI / "run-tests.py"), "--prebuilt", str(manifest), "--log-dir", tmp]
+            result = subprocess.run(runner, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+            self.assertEqual(result.returncode, 0, result.stdout)
+            next(root.glob("full_e2e-*")).write_text("#!/bin/sh\nexit 0\n")
+            self.assertNotEqual(subprocess.run(runner, stdout=subprocess.PIPE).returncode, 0)
+            self.assertEqual(subprocess.run(runner + ["--exclude-test", "full_e2e"], stdout=subprocess.PIPE).returncode, 0)
+            with mock.patch.object(TESTS, "test_executables", return_value=suite), \
+                    mock.patch.object(sys, "argv", ["run-tests.py", "--only", "full_e2e", "--log-dir", tmp]), \
+                    contextlib.redirect_stdout(io.StringIO()), self.assertRaises(SystemExit):
+                TESTS.main()
 
-            res = subprocess.run(
-                [sys.executable, str(CI / "run-tests.py"), "--prebuilt", str(manifest), "--log-dir", str(root)],
-                capture_output=True, text=True,
-            )
-            self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
-            self.assertFalse(marker.exists(), "unprivileged binary must be excluded by default")
-
-            find_res = subprocess.run(
-                [sys.executable, str(CI / "run-tests.py"), "--prebuilt", str(manifest), "--find-test", "unprivileged"],
-                capture_output=True, text=True,
-            )
-            self.assertEqual(find_res.returncode, 0, find_res.stderr)
-            self.assertEqual(find_res.stdout.strip(), str(unpriv))
+            for arg in ("--list", "--help", "--format=terse"):
+                with mock.patch.object(TESTS, "test_executables", return_value=suite), \
+                        mock.patch.object(sys, "argv", ["run-tests.py", "--only", "full_e2e", "--log-dir", tmp, "--", arg]), \
+                        contextlib.redirect_stdout(io.StringIO()):
+                    TESTS.main()
+            with mock.patch.object(TESTS, "test_executables", return_value=suite), \
+                    mock.patch.object(sys, "argv", ["run-tests.py", "--only", "unprivileged", "--log-dir", tmp]), \
+                    mock.patch.object(TESTS, "run_target") as run, \
+                    contextlib.redirect_stdout(io.StringIO()), self.assertRaises(SystemExit):
+                TESTS.main()
+            run.assert_not_called()
 
     def test_win7_pe_checker_rejects_bad_versions_and_non_amd64(self):
         check = runpy.run_path(str(CI / "check-win7-imports.py"))["check"]
@@ -106,11 +143,15 @@ class Tier3GatewayTests(unittest.TestCase):
     def test_centos7_guest_env_and_provision_syntax(self):
         runner = _load_module("run_centos7_kvm_suite", "run-centos7-kvm-suite.py")
         valid = {
+            "release": "CentOS Linux release 7.9.2009 (Core)",
+            "glibc": "glibc 2.17",
             "kernel": "3.10.0-1160.80.1.el7.x86_64",
             "selinux": "Enforcing",
             "df": "Filesystem Type 1K-blocks Used Available Use% Mounted on\n/dev/vda1 xfs 1 1 1 1% /",
         }
         self.assertEqual(runner.validate_guest_env(valid), [])
+        self.assertTrue(runner.validate_guest_env(dict(valid, release="CentOS Linux release 7.8")))
+        self.assertTrue(runner.validate_guest_env(dict(valid, glibc="glibc 2.28")))
         self.assertTrue(runner.validate_guest_env(dict(valid, kernel="6.8.0-45-generic")))
         self.assertTrue(runner.validate_guest_env(dict(valid, selinux="Permissive")))
         res = subprocess.run(["bash", "-n"], input=runner.build_provision_script(), text=True, capture_output=True)
@@ -122,25 +163,52 @@ class Tier3GatewayTests(unittest.TestCase):
             runner.PY38_SHA256,
             "abbe314e9b41603dde0a823b76f5bbbe17b3de3e5ac4ef06b759da5466711271",
         )
-        manifest = {
-            "workspace": r"D:\a\oauth2-mcp-gateway\oauth2-mcp-gateway",
-            "executables": [
-                {"rel_path": "target/debug/deps/oauth2_mcp_gateway-1111.exe", "kind": ["lib"]},
-                {"rel_path": "target/debug/deps/full_e2e-2222.exe", "kind": ["test"]},
-                {"rel_path": "target/debug/deps/unprivileged-3333.exe", "kind": ["test"]},
-            ],
-        }
+        manifest = win_manifest()
         script = runner.build_guest_script(manifest)
+        subprocess.run(["bash", "-n"], input=script.encode(), check=True)
+        self.assertNotIn("%ps_rc%", script)
+        self.assertIn("schtasks /delete /tn oauth2-mcp-gateway-ci-win7 /f || exit 1", script)
+        with self.assertRaises(SystemExit):
+            runner.build_guest_script(dict(manifest, executables=manifest["executables"][1:]))
         self.assertIn("run-windows-unprivileged.ps1", script)
         self.assertIn("-EnvPrefix GATEWAY -MinPassed 3", script)
         self.assertIn("oauth2-mcp-gateway-ci-win7", script)
         self.assertIn("GATEWAY_TEST_PYTHON", script)
         self.assertIn("GATEWAY_TEST_WORKSPACE", script)
         self.assertIn("^PASS: unprivileged Windows contract tests passed", script)
-        self.assertIn(r"^test result: FAILED\.", script)
+        self.assertIn(r"panicked at|test result: FAILED\.", script)
         self.assertIn(r"^test result: ok\. ([1-9][0-9]*) passed; 0 failed; 0 ignored;", script)
-        self.assertIn("$unprivPassedCount -ge 3", script)
-        self.assertIn("foreach ($line in $runnerLines)", script)
+        self.assertIn("Test-CleanSummary $unprivLines 3", script)
+
+    def test_win7_audit_requires_each_returned_log(self):
+        runner = _load_module("run_win7_kvm_suite", "run-win7-kvm-suite.py")
+        with tempfile.TemporaryDirectory() as tmp:
+            directory = Path(tmp)
+            (directory / "run.exit").write_text("0")
+            for key in ("test", "progress", "smoke"):
+                (directory / f"ci-{key}.log").write_text("ok")
+            contract = "".join(f"test unprivileged_{i} ... ok\n" for i in range(3))
+            contract += OK.replace("1 passed", "3 passed")
+            (directory / "ci-unprivileged.log").write_text(contract)
+            (directory / "ci-unpriv-runner.log").write_text(
+                contract + "PASS: unprivileged Windows contract tests passed\n")
+            for stem in executables():
+                if not stem.startswith("unprivileged-"):
+                    (directory / f"ci-{stem}.log").write_text(OK)
+            runner.audit_guest_logs(directory, win_manifest())
+            unpriv = directory / "ci-unprivileged.log"
+            unpriv.write_text(contract.replace("unprivileged_0", "win7_ole32_thunk::test"))
+            with self.assertRaises(SystemExit):
+                runner.audit_guest_logs(directory, win_manifest())
+            unpriv.write_text(contract)
+            target = next(directory.glob("ci-full_e2e-*.log"))
+            for content in ("", "panicked at", OK * 2, OK.replace("1 passed", "0 passed")):
+                target.write_text(content)
+                with self.assertRaises(SystemExit):
+                    runner.audit_guest_logs(directory, win_manifest())
+            target.unlink()
+            with self.assertRaises(FileNotFoundError):
+                runner.audit_guest_logs(directory, win_manifest())
 
     def test_windows_unprivileged_ps1_avoids_throw_finally_false_green(self):
         ps1 = (CI / "run-windows-unprivileged.ps1").read_text(encoding="utf-8")
@@ -150,6 +218,11 @@ class Tier3GatewayTests(unittest.TestCase):
         self.assertIn("^test result: FAILED\\.", ps1)
         self.assertIn("exit $exitCode", ps1)
         self.assertIn("exit 0", ps1)
+        self.assertIn("Get-LocalRecords 'Win32_UserProfile'", ps1)
+        self.assertIn("Remove-TestProfile $sid", ps1)
+        self.assertIn("$contractCount -lt $MinPassed", ps1)
+        self.assertIn("Assert-Fixture $stickyDir", ps1)
+        self.assertIn("_UNPRIV_SID=$userSid", ps1)
 
     def test_unix_unprivileged_script_syntax(self):
         res = subprocess.run(["bash", "-n", str(CI / "run-unix-unprivileged.sh")], text=True, capture_output=True)

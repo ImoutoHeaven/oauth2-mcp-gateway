@@ -49,7 +49,7 @@ Top-level fields:
   - `url`: upstream MCP endpoint URL (`http://` or `https://`, without userinfo, query, or fragment).
   - `bearer_tokens`: optional pool of non-empty ASCII Bearer tokens, default `[]`. When non-empty, each OAuth grant pins the least-loaded slot at authorization time and sends `Authorization: Bearer <token>` upstream. When empty, client OAuth `Authorization` is stripped and no upstream `Authorization` header is sent.
   - `auth_context`: optional object configuring delegated client authorization propagation to downstream services such as `mcp-hookd`:
-    - `check_listen`: loopback `IP:PORT` socket address (such as `"127.0.0.1:8083"`), distinct from `listen` with a non-zero port; non-loopback addresses fail startup.
+    - `check_listen`: loopback `IP:PORT` socket address (such as `"127.0.0.1:8083"`), on a separate listener. Both listeners accept port `0` for OS-assigned ports. A fixed address and port cannot match `listen`. Non-loopback addresses fail startup.
     - `check_token`: shared Bearer secret of at least `16` visible ASCII bytes (`0x21..=0x7E`) required on `POST /authorization/check`.
   - `passthrough_prefixes`: optional path prefixes starting and ending with `/` (such as `["/t/"]`), default `[]`. Prefixes cannot overlap `<resource_path>`, `/oauth/`, `/.well-known/`, `/healthz/`, or the path of `upstream.url` (matched case-insensitively).
   - `request_timeout_secs`: `5..=3600`, default `300`.
@@ -180,4 +180,4 @@ Budget tests leave `40,000` additional bytes available while the original respon
   - Integration tests locating `examples/` check `GATEWAY_TEST_WORKSPACE` before `env!("CARGO_MANIFEST_DIR")`, and `tests/common/mod.rs` honors `GATEWAY_TEST_PYTHON` so prebuilt suites execute inside CentOS 7.9 and Windows 7 SP1 KVM guests.
 - **Root CA notes**:
   - CentOS 7.9 uses `/etc/pki/tls/certs/ca-bundle.crt` from `ca-certificates` and supports `SSL_CERT_FILE` overrides.
-  - Windows CryptoAPI uses the OS root store and does not honor `SSL_CERT_FILE`.
+  - On Windows, `rustls-native-certs` loads `SSL_CERT_FILE` and `SSL_CERT_DIR` when either is set. Otherwise it reads the Windows root store through CryptoAPI.
